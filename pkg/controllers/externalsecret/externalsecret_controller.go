@@ -148,7 +148,17 @@ var (
 const (
 	indexESTargetSecretNameField = ".metadata.targetSecretName"
 	indexESTargetResourceField   = ".spec.target.resource"
+	indexSecretOwnerField        = ".metadata.labels.owner"
 )
+
+// ignoreInitialList drops the create events for the objects that existed at startup.
+// The initial list of ExternalSecrets already enqueues all of them, and workers only start once every
+// watched cache is synced, so the initial list of target Secrets has nothing to add.
+var ignoreInitialList = predicate.Funcs{
+	CreateFunc: func(e event.CreateEvent) bool {
+		return !e.IsInInitialList
+	},
+}
 
 // Reconciler reconciles a ExternalSecret object.
 type Reconciler struct {
@@ -167,13 +177,23 @@ type Reconciler struct {
 	EnableFloodGate                    bool
 	EnableGeneratorState               bool
 	AllowGenericTargets                bool
-	recorder                           record.EventRecorder
+	// StatusRefreshFlushInterval is how old the persisted status.refreshTime may get before a refresh
+	// that changed nothing else writes it again. Zero writes it on every refresh.
+	StatusRefreshFlushInterval time.Duration
+	recorder                   record.EventRecorder
 
 	// informerManager manages dynamic informers for generic targets
 	informerManager InformerManager
 
 	// supersededVersions holds the resourceVersions replaced by each ExternalSecret's last status update.
 	supersededVersions sync.Map
+
+	// unpersistedRefreshes holds an unpersistedRefresh for each ExternalSecret whose last refresh is
+	// newer than its persisted status.refreshTime, keyed by types.NamespacedName.
+	unpersistedRefreshes sync.Map
+
+	// ownerIndexEnabled is true if MetadataReader can list Secrets by indexSecretOwnerField.
+	ownerIndexEnabled bool
 }
 
 // Reconcile implements the main reconciliation loop
@@ -198,11 +218,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		esmetrics.GetCounterVec(esmetrics.SyncCallsKey).With(resourceLabels).Inc()
 	}()
 
+	// after a failure, only the persisted refresh time can be trusted.
+	defer func() {
+		if err != nil {
+			r.unpersistedRefreshes.Delete(req.NamespacedName)
+		}
+	}()
+
 	externalSecret := &esv1.ExternalSecret{}
 	err = r.Get(ctx, req.NamespacedName, externalSecret)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			r.supersededVersions.Delete(req.NamespacedName)
+			r.unpersistedRefreshes.Delete(req.NamespacedName)
 
 			// NOTE: this does not actually set the condition on the ExternalSecret, because it does not exist
 			//       this is a hack to disable metrics for deleted ExternalSecrets, see:
@@ -226,6 +254,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	// Handle deletion with finalizer
 	if !externalSecret.GetDeletionTimestamp().IsZero() {
 		r.supersededVersions.Delete(req.NamespacedName)
+		r.unpersistedRefreshes.Delete(req.NamespacedName)
 
 		// Always attempt cleanup to handle edge case where finalizer might be removed externally
 		if err := r.cleanupManagedSecrets(ctx, log, externalSecret); err != nil {
@@ -290,8 +319,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 
 	// Add finalizer if it doesn't exist
 	// Use Patch instead of Update to avoid claiming ownership of spec fields like refreshInterval
-	patch := client.MergeFrom(externalSecret.DeepCopy())
-	if controllerutil.AddFinalizer(externalSecret, ExternalSecretFinalizer) {
+	if !controllerutil.ContainsFinalizer(externalSecret, ExternalSecretFinalizer) {
+		patch := client.MergeFrom(externalSecret.DeepCopy())
+		controllerutil.AddFinalizer(externalSecret, ExternalSecretFinalizer)
 		if err := r.Patch(ctx, externalSecret, patch); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -299,6 +329,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 
 	// if this is a generic target, use a different reconciliation path
 	if isGenericTarget(externalSecret) {
+		// generic targets persist every refresh, drop what a previous Secret target left behind.
+		r.unpersistedRefreshes.Delete(req.NamespacedName)
+
 		// update the status of the ExternalSecret when this function returns, if needed
 		currentStatus := *externalSecret.Status.DeepCopy()
 		defer func() {
@@ -416,11 +449,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	//     - it exists
 	//     - it has the correct "managed" label
 	//     - it has the correct "data-hash" annotation
-	if !shouldRefresh(externalSecret) && isSecretValid(existingSecret, externalSecret) {
+	if !r.shouldRefresh(externalSecret) && isSecretValid(existingSecret, externalSecret) {
 		log.V(1).Info("skipping refresh")
 		outcome = tracing.OutcomeSkipped
 		return r.getRequeueResult(externalSecret), nil
 	}
+
+	// from here on we refresh: only a fully successful one may be remembered without persisting it.
+	r.unpersistedRefreshes.Delete(req.NamespacedName)
 
 	// update status of the ExternalSecret when this function returns, if needed.
 	// NOTE: we use the ability of deferred functions to update named return values `result` and `err`
@@ -514,6 +550,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		// In case provider secrets don't exist the kubernetes secret will be kept as-is.
 		case esv1.DeletionPolicyRetain:
 			r.markAsDone(externalSecret, start, log, esv1.ConditionReasonSecretSynced, msgSyncedRetain)
+			r.coalesceRefreshTime(externalSecret, currentStatus, start)
 			outcome = tracing.OutcomeSynced
 			return r.getRequeueResult(externalSecret), nil
 		// noop, handled below
@@ -576,6 +613,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		return validateSecretCandidate(secret)
 	}
 
+	// secretMutated is true if the target secret was created or updated
+	secretMutated := false
 	switch externalSecret.Spec.Target.CreationPolicy {
 	case esv1.CreatePolicyNone:
 		log.V(1).Info("secret creation skipped due to CreationPolicy=None")
@@ -583,7 +622,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	case esv1.CreatePolicyMerge:
 		// update the secret, if it exists
 		if existingSecret.UID != "" {
-			err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
+			secretMutated, err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
 		} else {
 			// if the secret does not exist, we wait until the next refresh interval
 			// rather than returning an error which would requeue immediately
@@ -597,10 +636,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		// ownerReference); it differs only in that ApplyTemplate keeps existing
 		// keys for it (see externalsecret_controller_template.go).
 		if existingSecret.UID == "" {
+			secretMutated = true
 			err = r.createSecret(ctx, mutationFunc, externalSecret, secretName)
 		} else {
 			// if the secret exists, we should update it
-			err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
+			secretMutated, err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
 		}
 	case esv1.CreatePolicyOwner:
 		// we may have orphaned secrets to clean up,
@@ -615,10 +655,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 
 		// create the secret, if it does not exist
 		if existingSecret.UID == "" {
+			secretMutated = true
 			err = r.createSecret(ctx, mutationFunc, externalSecret, secretName)
 		} else {
 			// if the secret exists, we should update it
-			err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
+			secretMutated, err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
 		}
 	}
 	if err != nil {
@@ -664,6 +705,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	}
 
 	r.markAsDone(externalSecret, start, log, esv1.ConditionReasonSecretSynced, msgSynced)
+	if !secretMutated {
+		r.coalesceRefreshTime(externalSecret, currentStatus, start)
+	}
 	outcome = tracing.OutcomeSynced
 	return r.getRequeueResult(externalSecret), nil
 }
@@ -855,11 +899,24 @@ func (r *Reconciler) getRequeueResult(externalSecret *esv1.ExternalSecret) ctrl.
 	// if the last refresh time is not set, requeue after the refresh interval
 	// note, this should not happen, as we only call this function on ExternalSecrets
 	// that have been reconciled at least once
-	if externalSecret.Status.RefreshTime.IsZero() {
+	lastRefresh := r.lastRefreshTime(externalSecret)
+	if lastRefresh.IsZero() {
 		return ctrl.Result{RequeueAfter: refreshInterval}
 	}
 
-	timeSinceLastRefresh := time.Since(externalSecret.Status.RefreshTime.Time)
+	now := time.Now()
+	timeSinceLastRefresh := now.Sub(lastRefresh.Time)
+
+	// these policies never refresh because of the last refresh time, so once it is out of the
+	// interval (or in the future) requeueing immediately would loop without ever refreshing.
+	// we still check back on every interval, to verify the target.
+	switch externalSecret.Spec.RefreshPolicy {
+	case esv1.RefreshPolicyCreatedOnce, esv1.RefreshPolicyOnChange:
+		if timeSinceLastRefresh < 0 || timeSinceLastRefresh >= refreshInterval {
+			return ctrl.Result{RequeueAfter: refreshInterval}
+		}
+	case esv1.RefreshPolicyPeriodic:
+	}
 
 	// if the last refresh time is in the future, we should requeue immediately
 	// note, this should not happen, as we always refresh an ExternalSecret
@@ -871,6 +928,11 @@ func (r *Reconciler) getRequeueResult(externalSecret *esv1.ExternalSecret) ctrl.
 	// if there is time remaining, requeue after the remaining time
 	if timeSinceLastRefresh < refreshInterval {
 		return ctrl.Result{RequeueAfter: refreshInterval - timeSinceLastRefresh}
+	}
+
+	// if the refresh is due but blocked by the sync windows, wait until they may allow it
+	if !isPeriodicRefreshAllowedByWindows(externalSecret, now) {
+		return ctrl.Result{RequeueAfter: min(untilSyncWindowsChange(externalSecret, now, refreshInterval), refreshInterval)}
 	}
 
 	// otherwise, requeue immediately
@@ -1049,11 +1111,14 @@ func (r *Reconciler) deleteOrphanedSecrets(ctx context.Context, log logr.Logger,
 	// and because the Secrets partials are always cached due to WatchesMetadata() in SetupWithManager()
 	secretListPartial := &metav1.PartialObjectMetadataList{}
 	secretListPartial.SetGroupVersionKind(v1.SchemeGroupVersion.WithKind("SecretList"))
-	listOpts := &client.ListOptions{
-		LabelSelector: labels.SelectorFromSet(map[string]string{
+	listOpts := &client.ListOptions{Namespace: externalSecret.Namespace}
+	if r.ownerIndexEnabled {
+		// a label selector makes the cache scan every Secret in the namespace
+		listOpts.FieldSelector = fields.OneTermEqualSelector(indexSecretOwnerField, ownerLabel)
+	} else {
+		listOpts.LabelSelector = labels.SelectorFromSet(map[string]string{
 			esv1.LabelOwner: ownerLabel,
-		}),
-		Namespace: externalSecret.Namespace,
+		})
 	}
 	if err := r.secretMetadataReader().List(ctx, secretListPartial, listOpts); err != nil {
 		return err
@@ -1113,6 +1178,7 @@ func (r *Reconciler) createSecret(ctx context.Context, mutationFunc func(ctx con
 	return nil
 }
 
+// updateSecret applies the mutation function to the existing secret, and reports whether the secret was written.
 func (r *Reconciler) updateSecret(
 	ctx context.Context,
 	log logr.Logger,
@@ -1120,16 +1186,15 @@ func (r *Reconciler) updateSecret(
 	mutationFunc func(ctx context.Context, secret *v1.Secret) error,
 	es *esv1.ExternalSecret,
 	secretName string,
-) (err error) {
+) (mutated bool, err error) {
 	ctx, span := startWriteSpan(ctx, writeOpUpdate)
 	defer func() { tracing.End(span, err) }()
-
 	fqdn := fqdnFor(es.Name)
 
 	// fail if the secret does not exist
 	// this should never happen because we check this before calling this function
 	if existingSecret.UID == "" {
-		return ctrlutil.Safe(fmt.Errorf(errUpdateNotFound, secretName))
+		return false, ctrlutil.Safe(fmt.Errorf(errUpdateNotFound, secretName))
 	}
 
 	// set the binding reference to the secret
@@ -1139,15 +1204,15 @@ func (r *Reconciler) updateSecret(
 	// mutate a copy of the existing secret with the mutation function
 	updatedSecret := existingSecret.DeepCopy()
 	if err := mutationFunc(ctx, updatedSecret); err != nil {
-		return fmt.Errorf(errMutate, updatedSecret.Name, err)
+		return false, fmt.Errorf(errMutate, updatedSecret.Name, err)
 	}
 
 	// if the secret does not need to be updated, return early
-	if equality.Semantic.DeepEqual(existingSecret, updatedSecret) {
+	if secretsEqual(existingSecret, updatedSecret) {
 		if span.IsRecording() {
 			span.SetAttributes(tracing.AttrWriteOp.String(writeOpNoop))
 		}
-		return nil
+		return false, nil
 	}
 
 	// if the existing secret is immutable, we can only update the object metadata
@@ -1161,7 +1226,7 @@ func (r *Reconciler) updateSecret(
 			// update the `existingSecret` object with the metadata from `updatedSecret`
 			// this lets us compare the objects to see if the immutable data/type was changed
 			existingSecret.ObjectMeta = *updatedSecret.ObjectMeta.DeepCopy()
-			dataChanged = !equality.Semantic.DeepEqual(existingSecret, updatedSecret)
+			dataChanged = !secretsEqual(existingSecret, updatedSecret)
 
 			// because we use labels and annotations to keep track of the secret,
 			// we need to update the metadata, regardless of if the immutable data was changed
@@ -1171,9 +1236,9 @@ func (r *Reconciler) updateSecret(
 				// if we get a conflict, we should return early to requeue immediately
 				// note, we don't wrap this error so we can handle it in the caller
 				if apierrors.IsConflict(err) {
-					return err
+					return false, err
 				}
-				return ctrlutil.Safe(fmt.Errorf(errUpdate, existingSecret.Name, err))
+				return false, ctrlutil.Safe(fmt.Errorf(errUpdate, existingSecret.Name, err))
 			}
 		} else {
 			// we know there was some change in the secret (or we would have returned early)
@@ -1184,8 +1249,12 @@ func (r *Reconciler) updateSecret(
 
 		// if the immutable data was changed, we should return an error
 		if dataChanged {
-			return ctrlutil.Safe(fmt.Errorf(errUpdate, existingSecret.Name, ErrSecretImmutable))
+			return false, ctrlutil.Safe(fmt.Errorf(errUpdate, existingSecret.Name, ErrSecretImmutable))
 		}
+
+		// only the metadata was changed, and it was already updated above
+		r.recorder.Event(es, v1.EventTypeNormal, esv1.ReasonUpdated, eventUpdated)
+		return true, nil
 	}
 
 	// update the secret
@@ -1193,9 +1262,9 @@ func (r *Reconciler) updateSecret(
 		// if we get a conflict, we should return early to requeue immediately
 		// note, we don't wrap this error so we can handle it in the caller
 		if apierrors.IsConflict(err) {
-			return err
+			return false, err
 		}
-		return ctrlutil.Safe(fmt.Errorf(errUpdate, updatedSecret.Name, err))
+		return false, ctrlutil.Safe(fmt.Errorf(errUpdate, updatedSecret.Name, err))
 	}
 
 	// only compute the key diff when debug verbosity is active (--loglevel=debug /
@@ -1216,7 +1285,7 @@ func (r *Reconciler) updateSecret(
 	}
 
 	r.recorder.Event(es, v1.EventTypeNormal, esv1.ReasonUpdated, eventUpdated)
-	return nil
+	return true, nil
 }
 
 // getManagedDataKeys returns the list of data keys in a secret which are managed by a specified owner.
@@ -1424,6 +1493,106 @@ func isPeriodicRefreshAllowedByWindows(es *esv1.ExternalSecret, at time.Time) bo
 	return allowed
 }
 
+// untilSyncWindowsChange returns how long after 'at' the SyncWindows blocking 'es' may allow a
+// refresh again, or fallback if that is unknown. The caller must have checked that they block at 'at'.
+func untilSyncWindowsChange(es *esv1.ExternalSecret, at time.Time, fallback time.Duration) time.Duration {
+	var boundary time.Time
+	for _, w := range es.Spec.SyncWindows.Windows {
+		sched, err := cronParser.Parse(w.Schedule)
+		if err != nil {
+			continue
+		}
+		switch es.Spec.SyncWindows.Kind {
+		case esv1.SyncWindowAllow:
+			// no window is active: wait for the first one to open.
+			if next := sched.Next(at); !next.IsZero() && (boundary.IsZero() || next.Before(boundary)) {
+				boundary = next
+			}
+		case esv1.SyncWindowDeny:
+			// every active window blocks: wait for the last one to close.
+			if !isWithinSyncWindow(sched, w.Duration.Duration, at) {
+				continue
+			}
+			// isWithinSyncWindow has a resolution of one second. Only a full second after a window
+			// closed does it see an occurrence that opened while that window was still active.
+			opened := sched.Next(at.Add(-w.Duration.Duration - time.Second))
+			if closed := opened.Add(w.Duration.Duration + time.Second); closed.After(boundary) {
+				boundary = closed
+			}
+		}
+	}
+	if !boundary.After(at) {
+		return fallback
+	}
+	return boundary.Sub(at)
+}
+
+// unpersistedRefresh is a successful refresh that was not written to the ExternalSecret status,
+// because it would have changed nothing but the refresh time. The other fields identify the
+// status it belongs to: it is void as soon as the ExternalSecret no longer matches them.
+type unpersistedRefresh struct {
+	uid                  types.UID
+	syncedRV             string
+	persistedRefreshTime metav1.Time
+	lastRefreshTime      time.Time
+}
+
+// lastRefreshTime returns when es was last refreshed, which can be later than its status says.
+func (r *Reconciler) lastRefreshTime(es *esv1.ExternalSecret) metav1.Time {
+	persisted := es.Status.RefreshTime
+	if r.StatusRefreshFlushInterval <= 0 {
+		return persisted
+	}
+	value, ok := r.unpersistedRefreshes.Load(types.NamespacedName{Name: es.Name, Namespace: es.Namespace})
+	if !ok {
+		return persisted
+	}
+	refresh := value.(unpersistedRefresh)
+	if refresh.uid != es.UID ||
+		refresh.syncedRV != es.Status.SyncedResourceVersion ||
+		!refresh.persistedRefreshTime.Equal(&persisted) ||
+		!refresh.lastRefreshTime.After(persisted.Time) {
+		return persisted
+	}
+	return metav1.NewTime(refresh.lastRefreshTime)
+}
+
+// coalesceRefreshTime keeps the refresh time of a successful refresh in memory, and restores the
+// persisted one in the status of es so that it is not written, if nothing else in the status changed
+// and the persisted refresh time is recent enough. The caller must not have changed the target secret.
+func (r *Reconciler) coalesceRefreshTime(es *esv1.ExternalSecret, persisted esv1.ExternalSecretStatus, refreshTime time.Time) {
+	if r.StatusRefreshFlushInterval <= 0 || persisted.RefreshTime.IsZero() {
+		return
+	}
+
+	// a persisted refresh time in the future must be corrected.
+	age := refreshTime.Sub(persisted.RefreshTime.Time)
+	if age < 0 || age >= r.StatusRefreshFlushInterval {
+		return
+	}
+
+	status := es.Status
+	status.RefreshTime = persisted.RefreshTime
+	if !equality.Semantic.DeepEqual(persisted, status) {
+		return
+	}
+
+	es.Status.RefreshTime = persisted.RefreshTime
+	r.unpersistedRefreshes.Store(types.NamespacedName{Name: es.Name, Namespace: es.Namespace}, unpersistedRefresh{
+		uid:                  es.UID,
+		syncedRV:             es.Status.SyncedResourceVersion,
+		persistedRefreshTime: persisted.RefreshTime,
+		lastRefreshTime:      refreshTime,
+	})
+}
+
+// shouldRefresh is like the function of the same name, but knows about refreshes that were not persisted.
+func (r *Reconciler) shouldRefresh(es *esv1.ExternalSecret) bool {
+	effective := *es
+	effective.Status.RefreshTime = r.lastRefreshTime(es)
+	return shouldRefresh(&effective)
+}
+
 func shouldRefresh(es *esv1.ExternalSecret) bool {
 	switch es.Spec.RefreshPolicy {
 	case esv1.RefreshPolicyCreatedOnce:
@@ -1551,6 +1720,15 @@ func (r *Reconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, opt
 	}
 	if r.MetadataReader == nil {
 		r.MetadataReader = mgr.GetCache()
+
+		// index the Secret metadata by owner label,
+		// this lets us find orphaned Secrets without scanning the whole namespace
+		secretMetadata := &metav1.PartialObjectMetadata{}
+		secretMetadata.SetGroupVersionKind(v1.SchemeGroupVersion.WithKind("Secret"))
+		if err := mgr.GetFieldIndexer().IndexField(ctx, secretMetadata, indexSecretOwnerField, indexSecretOwner); err != nil {
+			return err
+		}
+		r.ownerIndexEnabled = true
 	}
 	// Initialize informer manager only if generic targets are allowed
 	if r.AllowGenericTargets && r.informerManager == nil {
@@ -1613,7 +1791,7 @@ func (r *Reconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, opt
 		WatchesMetadata(
 			&v1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.findObjectsForSecret),
-			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}, secretHasESLabel),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}, secretHasESLabel, ignoreInitialList),
 		)
 
 	// Watch generic targets dynamically via the informer manager
@@ -1646,7 +1824,7 @@ func shouldEnqueueExternalSecretUpdate(oldObj, newObj client.Object) bool {
 		return true
 	}
 
-	if !equality.Semantic.DeepEqual(oldES.GetFinalizers(), newES.GetFinalizers()) {
+	if !equality.Semantic.DeepEqual(oldES.GetFinalizers(), newES.GetFinalizers()) && !isOwnFinalizerUpdate(oldES, newES) {
 		return true
 	}
 
@@ -1660,6 +1838,24 @@ func shouldEnqueueExternalSecretUpdate(oldObj, newObj client.Object) bool {
 	}
 
 	return !oldDeletion.Equal(newDeletion)
+}
+
+// isOwnFinalizerUpdate returns true if the finalizers changed only because our own was added, and the
+// status did not change. The reconcile that adds it carries on, so its echo needs no other one.
+func isOwnFinalizerUpdate(oldES, newES *esv1.ExternalSecret) bool {
+	if controllerutil.ContainsFinalizer(oldES, ExternalSecretFinalizer) || !newES.GetDeletionTimestamp().IsZero() {
+		return false
+	}
+	want := append(slices.Clone(oldES.GetFinalizers()), ExternalSecretFinalizer)
+	return slices.Equal(want, newES.GetFinalizers()) && equality.Semantic.DeepEqual(oldES.Status, newES.Status)
+}
+
+// indexSecretOwner returns the value of the owner label, which indexSecretOwnerField indexes.
+func indexSecretOwner(secret client.Object) []string {
+	if owner := secret.GetLabels()[esv1.LabelOwner]; owner != "" {
+		return []string{owner}
+	}
+	return nil
 }
 
 // rememberStatusUpdate records the resourceVersions replaced by a status update.
@@ -1724,7 +1920,8 @@ func (r *Reconciler) findObjectsForSecret(ctx context.Context, secret client.Obj
 		FieldSelector: fields.OneTermEqualSelector(indexESTargetSecretNameField, secret.GetName()),
 		Namespace:     secret.GetNamespace(),
 	}
-	err := r.List(ctx, externalSecretsList, listOps)
+	// we only read the names, so there is no need to copy the objects out of the cache
+	err := r.List(ctx, externalSecretsList, listOps, client.UnsafeDisableDeepCopy)
 	if err != nil {
 		return []reconcile.Request{}
 	}

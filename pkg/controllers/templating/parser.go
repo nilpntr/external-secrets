@@ -179,58 +179,14 @@ func (p *Parser) MergeMap(tplMap map[string]string, target string) error {
 
 // GetManagedAnnotationKeys returns the keys of the annotations managed by the given field owner.
 func GetManagedAnnotationKeys(obj metav1.Object, fieldOwner string) ([]string, error) {
-	return getManagedFieldKeys(obj, fieldOwner, func(fields map[string]any) []string {
-		metadataFields, exists := fields["f:metadata"]
-		if !exists {
-			return nil
-		}
-		mf, ok := metadataFields.(map[string]any)
-		if !ok {
-			return nil
-		}
-		annotationFields, exists := mf["f:annotations"]
-		if !exists {
-			return nil
-		}
-		af, ok := annotationFields.(map[string]any)
-		if !ok {
-			return nil
-		}
-		var keys []string
-		for k := range af {
-			keys = append(keys, k)
-		}
-		return keys
-	})
+	return getManagedMetadataKeys(obj, fieldOwner, "f:annotations")
 }
 
 // GetManagedLabelKeys returns the keys of labels that are managed by the given field owner.
 // It checks the ManagedFields of the object for entries with the specified field owner
 // and extracts the keys of the labels from the fields managed by that owner.
 func GetManagedLabelKeys(obj metav1.Object, fieldOwner string) ([]string, error) {
-	return getManagedFieldKeys(obj, fieldOwner, func(fields map[string]any) []string {
-		metadataFields, exists := fields["f:metadata"]
-		if !exists {
-			return nil
-		}
-		mf, ok := metadataFields.(map[string]any)
-		if !ok {
-			return nil
-		}
-		labelFields, exists := mf["f:labels"]
-		if !exists {
-			return nil
-		}
-		lf, ok := labelFields.(map[string]any)
-		if !ok {
-			return nil
-		}
-		var keys []string
-		for k := range lf {
-			keys = append(keys, k)
-		}
-		return keys
-	})
+	return getManagedMetadataKeys(obj, fieldOwner, "f:labels")
 }
 
 // FieldOwner returns the field manager name ESO writes under for the named resource. Readers
@@ -251,32 +207,32 @@ func FieldOwner(name string) string {
 // alone. Callers merge what they render now over the result, so a key the owner has stopped
 // rendering disappears instead of surviving in the live object forever.
 func ClearOwnedMetadata(obj metav1.Object, owner string, labels, annotations map[string]string) error {
-	labelKeys, err := GetManagedLabelKeys(obj, owner)
+	owned, err := getManagedFields(obj, owner)
 	if err != nil {
 		return err
 	}
-	for _, key := range labelKeys {
+	for _, key := range metadataKeys(owned, "f:labels") {
 		delete(labels, key)
 	}
-
-	annotationKeys, err := GetManagedAnnotationKeys(obj, owner)
-	if err != nil {
-		return err
-	}
-	for _, key := range annotationKeys {
+	for _, key := range metadataKeys(owned, "f:annotations") {
 		delete(annotations, key)
 	}
 
 	return nil
 }
 
-func getManagedFieldKeys(
-	obj metav1.Object,
-	fieldOwner string,
-	process func(fields map[string]any) []string,
-) ([]string, error) {
+func getManagedMetadataKeys(obj metav1.Object, fieldOwner, section string) ([]string, error) {
+	owned, err := getManagedFields(obj, fieldOwner)
+	if err != nil {
+		return nil, err
+	}
+	return metadataKeys(owned, section), nil
+}
+
+// getManagedFields decodes every managedFields entry of obj written by the given field owner.
+func getManagedFields(obj metav1.Object, fieldOwner string) ([]map[string]any, error) {
 	fqdn := FieldOwner(fieldOwner)
-	var keys []string
+	var owned []map[string]any
 	for _, v := range obj.GetManagedFields() {
 		if v.Manager != fqdn {
 			continue
@@ -286,12 +242,25 @@ func getManagedFieldKeys(
 		if err != nil {
 			return nil, fmt.Errorf("error unmarshaling managed fields: %w", err)
 		}
-		for _, key := range process(fields) {
+		owned = append(owned, fields)
+	}
+	return owned, nil
+}
+
+// metadataKeys returns the keys found under the given section ("f:labels" or "f:annotations")
+// of the decoded managedFields entries.
+func metadataKeys(owned []map[string]any, section string) []string {
+	var keys []string
+	for _, fields := range owned {
+		// a missing or mistyped level yields a nil map, which has no keys.
+		metadataFields, _ := fields["f:metadata"].(map[string]any)
+		sectionFields, _ := metadataFields[section].(map[string]any)
+		for key := range sectionFields {
 			if key == "." {
 				continue
 			}
 			keys = append(keys, strings.TrimPrefix(key, "f:"))
 		}
 	}
-	return keys, nil
+	return keys
 }

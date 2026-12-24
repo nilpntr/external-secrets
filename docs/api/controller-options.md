@@ -41,6 +41,7 @@ reconciler.
 | `--metrics-addr`                              | string   | :8080   | The address the metric endpoint binds to.                                                                                                                          |
 | `--namespace`                                 | string   | -       | watch external secrets scoped in the provided namespace only. ClusterSecretStore can be used but only work if it doesn't reference resources from other namespaces |
 | `--store-requeue-interval`                    | duration | 5m0s    | Default Time duration between reconciling (Cluster)SecretStores                                                                                                    |
+| `--status-refresh-flush-interval`             | duration | 5m0s    | How old `status.refreshTime` of an ExternalSecret may get before a refresh that changed nothing else writes it again, see [below](#status-refresh-time). `0` writes it on every refresh. |
 | `--enable-http2`                              | boolean  | false   | If set, HTTP/2 will be enabled for the metrics server                                                                                                              |
 | `--metrics-secure`                            | boolean  | false   | Enable HTTPS for the metrics endpoint.                                                                                                                             |
 | `--tls-ciphers`                               | string   |         | comma separated list of tls ciphers allowed for the metrics server. This does not apply to TLS 1.3 as the ciphers are selected automatically. Insecure suites are rejected. Available suites: https://pkg.go.dev/crypto/tls#CipherSuites |
@@ -53,6 +54,14 @@ reconciler.
 | `--otel-service-name`                         | string   | external-secrets | The `service.name` reported in traces.                                                                                                                             |
 | `--otel-anonymize`                            | boolean  | false   | Replace the names of namespaces, resources, stores, controller classes and remote keys in traces with salted hashes.                                               |
 | `--otel-anonymize-salt`                       | string   |         | Salt for `--otel-anonymize`. If empty, the `ESO_OTEL_ANONYMIZE_SALT` environment variable is used, or a random salt per process.                                   |
+
+### Status refresh time
+
+A refresh that finds the target Secret up to date changes nothing but `status.refreshTime`. To save a write to the Kubernetes API for each of them, the controller keeps the time of such a refresh in memory, and only writes it once the stored value is older than `--status-refresh-flush-interval`. `status.refreshTime` can therefore lag behind the last refresh by up to that interval plus the `refreshInterval`. ExternalSecrets with a `refreshInterval` of at least the flush interval are not affected, and neither are generic targets.
+
+How often the provider is queried does not change. Any other change is still written immediately, such as an updated Secret, a changed ExternalSecret, or an error. The times in memory are lost when the controller restarts, so an ExternalSecret can refresh once earlier than its `refreshInterval` after a restart.
+
+Set the flag to `0` if you monitor `status.refreshTime` and need it to be exact.
 
 ### Debug-level logging
 
