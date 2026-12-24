@@ -246,7 +246,7 @@ func ReplaceKeyBounded(re *regexp.Regexp, key, target string, budget *int) (stri
 func RewriteTransform(operation esv1.ExternalSecretRewriteTransform, in map[string][]byte) (map[string][]byte, error) {
 	out := make(map[string][]byte)
 
-	tmpl, err := template.New("transform").Funcs(estemplate.FuncMap()).Parse(operation.Template)
+	tmpl, err := template.New("transform").Funcs(estemplate.FuncsFor(operation.Template)).Parse(operation.Template)
 	if err != nil {
 		return nil, fmt.Errorf("transform failed with failed to parse template: %w", err)
 	}

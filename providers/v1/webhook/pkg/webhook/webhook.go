@@ -27,6 +27,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	tpl "text/template"
 
 	"github.com/Azure/go-ntlmssp"
@@ -461,7 +462,15 @@ func ExecuteTemplate(tmpl string, data map[string]map[string]string) (bytes.Buff
 	if tmpl == "" {
 		return result, nil
 	}
-	urlt, err := tpl.New("webhooktemplate").Funcs(template.FuncMap()).Parse(tmpl)
+	if !strings.Contains(tmpl, "{{") {
+		out, err := template.ExecuteLiteral(tmpl)
+		if err != nil {
+			return result, err
+		}
+		result.Write(out)
+		return result, nil
+	}
+	urlt, err := tpl.New("webhooktemplate").Funcs(template.FuncsFor(tmpl)).Parse(tmpl)
 	if err != nil {
 		return result, err
 	}

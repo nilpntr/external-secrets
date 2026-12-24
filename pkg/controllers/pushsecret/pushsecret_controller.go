@@ -1267,7 +1267,7 @@ func compileRewrite(op esapi.PushSecretRewrite) (func(string) (string, error), e
 			return esutils.ReplaceKeyBounded(re, key, target, &budget)
 		}, nil
 	case op.Transform != nil:
-		tmpl, err := template.New("t").Funcs(estemplate.FuncMap()).Parse(op.Transform.Template)
+		tmpl, err := template.New("t").Funcs(estemplate.FuncsFor(op.Transform.Template)).Parse(op.Transform.Template)
 		if err != nil {
 			return nil, fmt.Errorf("invalid template: %w", err)
 		}

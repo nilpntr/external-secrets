@@ -26,6 +26,8 @@ import (
 	"testing"
 
 	"github.com/spf13/pflag"
+
+	"github.com/external-secrets/external-secrets/runtime/template/v2/sprig"
 )
 
 func TestExecuteRequestLimitsResponseBody(t *testing.T) {
@@ -159,6 +161,36 @@ func TestExecuteTemplateIsBounded(t *testing.T) {
 	out, err := ExecuteTemplateString(`{{ .a.b }}`, map[string]map[string]string{"a": {"b": "ok"}})
 	if err != nil || out != "ok" {
 		t.Errorf("ExecuteTemplateString() = %q, %v; want \"ok\", nil", out, err)
+	}
+}
+
+func TestExecuteTemplateLiteralAndFunctions(t *testing.T) {
+	data := map[string]map[string]string{"a": {"b": "ok"}}
+	for _, tc := range []struct{ tmpl, want string }{
+		{"", ""},
+		{`{"plain": "json }}"}`, `{"plain": "json }}"}`},
+		{`{{ .a.b | upper | b64enc }}`, "T0s="},
+		{`{{ define "x" }}{{ upper . }}{{ end }}{{ template "x" .a.b }}`, "OK"},
+	} {
+		out, err := ExecuteTemplateString(tc.tmpl, data)
+		if err != nil || out != tc.want {
+			t.Errorf("ExecuteTemplateString(%q) = %q, %v; want %q, nil", tc.tmpl, out, err, tc.want)
+		}
+	}
+	for _, tmpl := range []string{`{{ nosuchfunc .a.b }}`, `{{ .a.b`} {
+		if _, err := ExecuteTemplate(tmpl, data); err == nil {
+			t.Errorf("ExecuteTemplate(%q) error = nil, want parse error", tmpl)
+		}
+	}
+
+	atLimit := strings.Repeat("x", sprig.MaxGeneratedBytes)
+	out, err := ExecuteTemplateString(atLimit, nil)
+	if err != nil || out != atLimit {
+		t.Errorf("literal at the limit: got %d bytes, %v; want %d, nil", len(out), err, len(atLimit))
+	}
+	buf, err := ExecuteTemplate(atLimit+"x", nil)
+	if err == nil || !strings.Contains(err.Error(), "template output exceeds") || buf.Len() != 0 {
+		t.Errorf("literal over the limit: got %d bytes, %v; want output limit error", buf.Len(), err)
 	}
 }
 
