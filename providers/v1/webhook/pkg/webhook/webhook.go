@@ -18,16 +18,20 @@ package webhook
 
 import (
 	"bytes"
+	"container/list"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	tpl "text/template"
 
 	"github.com/Azure/go-ntlmssp"
@@ -41,6 +45,117 @@ import (
 	"github.com/external-secrets/external-secrets/runtime/metrics"
 	"github.com/external-secrets/external-secrets/runtime/template/v2"
 )
+
+const (
+	sharedTransportMaxIdleConns        = 256
+	sharedTransportMaxIdleConnsPerHost = 64
+	maxCachedCATransports              = 64
+)
+
+var (
+	defaultTransportMu     sync.Mutex
+	sharedDefaultTransport *http.Transport
+
+	caTransportCache = newCATransportLRU(maxCachedCATransports)
+)
+
+type caTransportEntry struct {
+	key       [32]byte
+	transport *http.Transport
+}
+
+type caTransportLRU struct {
+	maxEntries int
+	mu         sync.Mutex
+	lru        *list.List
+	entries    map[[32]byte]*list.Element
+}
+
+func newCATransportLRU(maxEntries int) *caTransportLRU {
+	return &caTransportLRU{
+		maxEntries: maxEntries,
+		lru:        list.New(),
+		entries:    make(map[[32]byte]*list.Element),
+	}
+}
+
+func (c *caTransportLRU) getOrCreate(caPEM []byte) (*http.Transport, error) {
+	key := sha256.Sum256(caPEM)
+
+	c.mu.Lock()
+	if elem, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(elem)
+		tr := elem.Value.(*caTransportEntry).transport
+		c.mu.Unlock()
+		return tr, nil
+	}
+	c.mu.Unlock()
+
+	caCertPool := x509.NewCertPool()
+	if !caCertPool.AppendCertsFromPEM(caPEM) {
+		return nil, errors.New("failed to append cabundle")
+	}
+
+	transport, err := esutils.CloneDefaultHTTPTransport()
+	if err != nil {
+		return nil, err
+	}
+	transport.MaxIdleConns = sharedTransportMaxIdleConns
+	transport.MaxIdleConnsPerHost = sharedTransportMaxIdleConnsPerHost
+	transport.TLSClientConfig = &tls.Config{
+		RootCAs:       caCertPool,
+		Renegotiation: tls.RenegotiateOnceAsClient,
+	}
+
+	var evicted []*http.Transport
+	c.mu.Lock()
+	if elem, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(elem)
+		tr := elem.Value.(*caTransportEntry).transport
+		c.mu.Unlock()
+		return tr, nil
+	}
+	elem := c.lru.PushFront(&caTransportEntry{
+		key:       key,
+		transport: transport,
+	})
+	c.entries[key] = elem
+	for c.lru.Len() > c.maxEntries {
+		back := c.lru.Back()
+		if back == nil {
+			break
+		}
+		entry := back.Value.(*caTransportEntry)
+		delete(c.entries, entry.key)
+		c.lru.Remove(back)
+		evicted = append(evicted, entry.transport)
+	}
+	c.mu.Unlock()
+
+	for _, tr := range evicted {
+		tr.CloseIdleConnections()
+	}
+
+	return transport, nil
+}
+
+func getSharedDefaultTransport() (*http.Transport, error) {
+	defaultTransportMu.Lock()
+	defer defaultTransportMu.Unlock()
+
+	if sharedDefaultTransport != nil {
+		return sharedDefaultTransport, nil
+	}
+	transport, err := esutils.CloneDefaultHTTPTransport()
+	if err != nil {
+		return nil, err
+	}
+	transport.ForceAttemptHTTP2 = true
+	transport.MaxIdleConns = sharedTransportMaxIdleConns
+	transport.MaxIdleConnsPerHost = sharedTransportMaxIdleConnsPerHost
+	sharedDefaultTransport = transport
+	return sharedDefaultTransport, nil
+}
 
 // Webhook implements functionality to interact with webhook endpoints
 // to retrieve and push secrets.
@@ -87,12 +202,27 @@ func (w *Webhook) GetSecretMap(ctx context.Context, provider *Spec, ref *esv1.Ex
 	if err != nil {
 		return nil, err
 	}
+	return parseSecretMap(provider, result)
+}
+
+// GetSecretMapWithTemplateData retrieves a secret from a webhook endpoint using
+// precomputed template data and processes the response as a map of key-value pairs.
+func (w *Webhook) GetSecretMapWithTemplateData(ctx context.Context, provider *Spec, escapedData, rawData map[string]map[string]string) (map[string][]byte, error) {
+	result, err := w.GetWebhookDataWithTemplateData(ctx, provider, escapedData, rawData)
+	if err != nil {
+		return nil, err
+	}
+	return parseSecretMap(provider, result)
+}
+
+func parseSecretMap(provider *Spec, result []byte) (map[string][]byte, error) {
 	// We always want json here, so just parse it out
 	jsondata := any(nil)
 	if err := json.Unmarshal(result, &jsondata); err != nil {
 		return nil, fmt.Errorf("failed to parse response json: %w", err)
 	}
 	// Get subdata via jsonpath, if given
+	var err error
 	if provider.Result.JSONPath != "" {
 		jsondata, err = jsonpath.Get(provider.Result.JSONPath, jsondata)
 		if err != nil {
@@ -122,6 +252,79 @@ func (w *Webhook) GetSecretMap(ctx context.Context, provider *Spec, ref *esv1.Ex
 		}
 	}
 	return values, nil
+}
+
+// PrepareTemplateData fetches store secrets once and returns both URL-escaped and raw template data maps.
+func (w *Webhook) PrepareTemplateData(ctx context.Context, ref *esv1.ExternalSecretDataRemoteRef, secrets []Secret) (escapedData, rawData map[string]map[string]string, err error) {
+	secretData := make(map[string]map[string]string, len(secrets))
+	if err := w.getTemplatedSecrets(ctx, secrets, secretData); err != nil {
+		return nil, nil, err
+	}
+
+	escapedData = make(map[string]map[string]string, len(secretData)+1)
+	rawData = make(map[string]map[string]string, len(secretData)+1)
+	if ref != nil {
+		escapedData["remoteRef"] = map[string]string{
+			"key":       url.QueryEscape(ref.Key),
+			"version":   url.QueryEscape(ref.Version),
+			"property":  url.QueryEscape(ref.Property),
+			"namespace": w.Namespace,
+		}
+		rawData["remoteRef"] = map[string]string{
+			"key":       ref.Key,
+			"version":   ref.Version,
+			"property":  ref.Property,
+			"namespace": w.Namespace,
+		}
+	}
+	mergeSecretMaps(escapedData, rawData, secretData)
+	return escapedData, rawData, nil
+}
+
+func (w *Webhook) prepareTemplatePushData(ctx context.Context, ref esv1.PushSecretData, secrets []Secret) (escapedData, rawData map[string]map[string]string, err error) {
+	secretData := make(map[string]map[string]string, len(secrets))
+	if err := w.getTemplatedSecrets(ctx, secrets, secretData); err != nil {
+		return nil, nil, err
+	}
+
+	escapedData = make(map[string]map[string]string, len(secretData)+1)
+	rawData = make(map[string]map[string]string, len(secretData)+1)
+	if ref != nil {
+		escapedRef := map[string]string{
+			"remoteKey": url.QueryEscape(ref.GetRemoteKey()),
+		}
+		rawRef := map[string]string{
+			"remoteKey": ref.GetRemoteKey(),
+		}
+		if v := ref.GetSecretKey(); v != "" {
+			escapedRef["secretKey"] = url.QueryEscape(v)
+			rawRef["secretKey"] = v
+		}
+		escapedData["remoteRef"] = escapedRef
+		rawData["remoteRef"] = rawRef
+	}
+	mergeSecretMaps(escapedData, rawData, secretData)
+	return escapedData, rawData, nil
+}
+
+func mergeSecretMaps(escapedData, rawData, secretData map[string]map[string]string) {
+	for name, kv := range secretData {
+		if name == "remoteRef" {
+			if escapedData["remoteRef"] == nil {
+				escapedData["remoteRef"] = maps.Clone(kv)
+			} else {
+				maps.Copy(escapedData["remoteRef"], kv)
+			}
+			if rawData["remoteRef"] == nil {
+				rawData["remoteRef"] = maps.Clone(kv)
+			} else {
+				maps.Copy(rawData["remoteRef"], kv)
+			}
+			continue
+		}
+		escapedData[name] = kv
+		rawData[name] = kv
+	}
 }
 
 // GetTemplateData prepares the template data for webhook requests based on the given remote reference.
@@ -202,14 +405,20 @@ func (w *Webhook) GetWebhookData(ctx context.Context, provider *Spec, ref *esv1.
 		return nil, errors.New("http client not initialized")
 	}
 
-	// Parse store secrets
-	escapedData, err := w.GetTemplateData(ctx, ref, provider.Secrets, true)
+	// Parse store secrets once for both URL-escaped and raw template execution
+	escapedData, rawData, err := w.PrepareTemplateData(ctx, ref, provider.Secrets)
 	if err != nil {
 		return nil, err
 	}
-	rawData, err := w.GetTemplateData(ctx, ref, provider.Secrets, false)
-	if err != nil {
-		return nil, err
+
+	return w.GetWebhookDataWithTemplateData(ctx, provider, escapedData, rawData)
+}
+
+// GetWebhookDataWithTemplateData makes a request to the webhook endpoint using
+// precomputed URL-escaped and raw template data maps.
+func (w *Webhook) GetWebhookDataWithTemplateData(ctx context.Context, provider *Spec, escapedData, rawData map[string]map[string]string) ([]byte, error) {
+	if w.HTTP == nil {
+		return nil, errors.New("http client not initialized")
 	}
 
 	// set method
@@ -244,16 +453,11 @@ func (w *Webhook) PushWebhookData(ctx context.Context, provider *Spec, data []by
 		method = http.MethodPost
 	}
 
-	escapedData, err := w.GetTemplatePushData(ctx, remoteKey, provider.Secrets, true)
+	escapedData, rawData, err := w.prepareTemplatePushData(ctx, remoteKey, provider.Secrets)
 	if err != nil {
 		return err
 	}
 	escapedData["remoteRef"][remoteKey.GetRemoteKey()] = url.QueryEscape(string(data))
-
-	rawData, err := w.GetTemplatePushData(ctx, remoteKey, provider.Secrets, false)
-	if err != nil {
-		return err
-	}
 	rawData["remoteRef"][remoteKey.GetRemoteKey()] = string(data)
 
 	url, err := ExecuteTemplateString(provider.URL, escapedData)
@@ -384,56 +588,77 @@ func (w *Webhook) GetHTTPClient(ctx context.Context, provider *Spec) (*http.Clie
 		c.Timeout = provider.Timeout.Duration
 	}
 
-	// add CA to client if it is there
-	if len(provider.CABundle) > 0 || provider.CAProvider != nil {
-		caCertPool, err := w.GetCACertPool(ctx, provider)
-		if err != nil {
-			return nil, err
-		}
+	hasCA := len(provider.CABundle) > 0 || provider.CAProvider != nil
+	hasNTLM := provider.Auth != nil && provider.Auth.NTLM != nil
 
-		tlsConf := &tls.Config{
-			RootCAs:       caCertPool,
-			Renegotiation: tls.RenegotiateOnceAsClient,
-		}
-
+	switch {
+	case hasNTLM:
+		// NTLM authenticates connections per credential, so keep a dedicated transport per client.
 		transport, err := esutils.CloneDefaultHTTPTransport()
 		if err != nil {
 			return nil, err
 		}
-		transport.TLSClientConfig = tlsConf
-		c.Transport = transport
-	}
-	// add authentication method if it's there
-	if provider.Auth != nil {
-		if provider.Auth.NTLM != nil {
-			transport, ok := c.Transport.(*http.Transport)
-			if !ok {
-				cloned, err := esutils.CloneDefaultHTTPTransport()
-				if err != nil {
-					return nil, err
-				}
-				transport = cloned
+		if hasCA {
+			caCertPool, err := w.GetCACertPool(ctx, provider)
+			if err != nil {
+				return nil, err
 			}
-			transport.TLSNextProto = map[string]func(authority string, c *tls.Conn) http.RoundTripper{} // Needed to disable HTTP/2
-			c.Transport = &ntlmssp.Negotiator{RoundTripper: transport}
+			transport.TLSClientConfig = &tls.Config{
+				RootCAs:       caCertPool,
+				Renegotiation: tls.RenegotiateOnceAsClient,
+			}
 		}
-		// add additional auth methods here
+		transport.TLSNextProto = map[string]func(authority string, c *tls.Conn) http.RoundTripper{} // Needed to disable HTTP/2
+		c.Transport = &ntlmssp.Negotiator{RoundTripper: transport}
+	case hasCA:
+		ca, err := w.fetchCACert(ctx, provider)
+		if err != nil {
+			return nil, err
+		}
+		transport, err := caTransportCache.getOrCreate(ca)
+		if err != nil {
+			return nil, err
+		}
+		c.Transport = transport
+	default:
+		transport, err := getSharedDefaultTransport()
+		if err != nil {
+			return nil, err
+		}
+		c.Transport = transport
 	}
 
 	// return client with all add-ons
 	return c, nil
 }
 
-// GetCACertPool returns a certificate pool for TLS connections based on provider configuration.
-func (w *Webhook) GetCACertPool(ctx context.Context, provider *Spec) (*x509.CertPool, error) {
-	caCertPool := x509.NewCertPool()
-	ca, err := esutils.FetchCACertFromSource(ctx, esutils.CreateCertOpts{
+// Close releases per-client HTTP resources (such as dedicated NTLM transports)
+// without closing shared pooled transports.
+func (w *Webhook) Close() {
+	if w.HTTP == nil {
+		return
+	}
+	if neg, ok := w.HTTP.Transport.(*ntlmssp.Negotiator); ok {
+		if tr, ok := neg.RoundTripper.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+}
+
+func (w *Webhook) fetchCACert(ctx context.Context, provider *Spec) ([]byte, error) {
+	return esutils.FetchCACertFromSource(ctx, esutils.CreateCertOpts{
 		CABundle:   provider.CABundle,
 		CAProvider: provider.CAProvider,
 		StoreKind:  w.StoreKind,
 		Namespace:  w.Namespace,
 		Client:     w.Kube,
 	})
+}
+
+// GetCACertPool returns a certificate pool for TLS connections based on provider configuration.
+func (w *Webhook) GetCACertPool(ctx context.Context, provider *Spec) (*x509.CertPool, error) {
+	caCertPool := x509.NewCertPool()
+	ca, err := w.fetchCACert(ctx, provider)
 	if err != nil {
 		return nil, err
 	}

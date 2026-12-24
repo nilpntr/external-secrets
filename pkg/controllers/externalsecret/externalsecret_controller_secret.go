@@ -50,7 +50,7 @@ func (r *Reconciler) GetProviderSecretData(ctx context.Context, externalSecret *
 	// Clientmanager keeps track of the client instances
 	// that are created during the fetching process and closes clients
 	// if needed.
-	mgr := secretstore.NewManager(r.Client, r.ControllerClass, r.EnableFloodGate)
+	mgr := secretstore.NewManager(r.providerClient(), r.ControllerClass, r.EnableFloodGate)
 	defer func() {
 		_ = mgr.Close(ctx)
 	}()

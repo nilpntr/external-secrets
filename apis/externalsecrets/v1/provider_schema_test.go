@@ -18,9 +18,13 @@ package v1
 
 import (
 	"context"
+	"encoding/json"
+	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -205,4 +209,90 @@ func TestRegisterGCP(t *testing.T) {
 	p2, err := GetProvider(secretStore)
 	assert.Nil(t, err)
 	assert.Equal(t, testProvider, p2)
+}
+
+func TestGetProviderNameParityAllFields(t *testing.T) {
+	providerType := reflect.TypeFor[SecretStoreProvider]()
+	require.Positive(t, providerType.NumField())
+
+	for i := range providerType.NumField() {
+		field := providerType.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		t.Run(field.Name, func(t *testing.T) {
+			spec := &SecretStoreProvider{}
+			v := reflect.ValueOf(spec).Elem().Field(i)
+			require.Equal(t, reflect.Pointer, v.Kind(), "expected pointer field %s", field.Name)
+			v.Set(reflect.New(field.Type.Elem()))
+
+			got, err := getProviderName(spec)
+			require.NoError(t, err)
+
+			// Reference check via JSON marshal/unmarshal.
+			raw, err := json.Marshal(spec)
+			require.NoError(t, err)
+			var m map[string]any
+			require.NoError(t, json.Unmarshal(raw, &m))
+			require.Len(t, m, 1)
+			var want string
+			for k := range m {
+				want = k
+			}
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+func TestGetProviderNameErrorCasesAndConcurrency(t *testing.T) {
+	t.Run("nil provider", func(t *testing.T) {
+		_, err := getProviderName(nil)
+		require.EqualError(t, err, "secret stores must only have exactly one backend specified, found 0")
+	})
+
+	t.Run("zero providers", func(t *testing.T) {
+		_, err := getProviderName(&SecretStoreProvider{})
+		require.EqualError(t, err, "secret stores must only have exactly one backend specified, found 0")
+	})
+
+	t.Run("two providers", func(t *testing.T) {
+		_, err := getProviderName(&SecretStoreProvider{
+			AWS:     &AWSProvider{},
+			Webhook: &WebhookProvider{},
+		})
+		require.EqualError(t, err, "secret stores must only have exactly one backend specified, found 2")
+	})
+
+	t.Run("three providers", func(t *testing.T) {
+		_, err := getProviderName(&SecretStoreProvider{
+			AWS:     &AWSProvider{},
+			Vault:   &VaultProvider{},
+			Webhook: &WebhookProvider{},
+		})
+		require.EqualError(t, err, "secret stores must only have exactly one backend specified, found 3")
+	})
+
+	t.Run("concurrent GetProvider", func(t *testing.T) {
+		testProvider := &PP{}
+		ForceRegister(testProvider, &SecretStoreProvider{Webhook: &WebhookProvider{}}, MaintenanceStatusMaintained)
+		store := &SecretStore{
+			Spec: SecretStoreSpec{
+				Provider: &SecretStoreProvider{Webhook: &WebhookProvider{}},
+			},
+		}
+
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 50 {
+					p, err := GetProvider(store)
+					assert.NoError(t, err)
+					assert.Equal(t, testProvider, p)
+				}
+			}()
+		}
+		wg.Wait()
+	})
 }

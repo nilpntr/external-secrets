@@ -81,6 +81,7 @@ const (
 // specified secret stores according to the defined policies and templates.
 type Reconciler struct {
 	client.Client
+	ProviderClient            client.Client
 	Log                       logr.Logger
 	Scheme                    *runtime.Scheme
 	recorder                  record.EventRecorder
@@ -192,7 +193,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	defer func() { pushSecretReconcileDuration.With(resourceLabels).Set(float64(time.Since(start))) }()
 
 	var ps esapi.PushSecret
-	mgr := secretstore.NewManager(r.Client, r.ControllerClass, false)
+	mgr := secretstore.NewManager(r.providerClient(), r.ControllerClass, false)
 	defer func() {
 		_ = mgr.Close(ctx)
 	}()
@@ -400,6 +401,13 @@ func (r *Reconciler) shouldSkipClusterSecretStore(ps *esapi.PushSecret) bool {
 		}
 	}
 	return false
+}
+
+func (r *Reconciler) providerClient() client.Client {
+	if r.ProviderClient != nil {
+		return r.ProviderClient
+	}
+	return r.Client
 }
 
 // handleSourceSecretDeleted cleans up provider secrets when source Secret is unavailable.

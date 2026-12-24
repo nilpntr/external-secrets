@@ -17,17 +17,46 @@ limitations under the License.
 package v1
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 	"sync"
 )
 
-var builder map[string]Provider
-var buildlock sync.RWMutex
+type providerField struct {
+	name  string
+	index int
+}
+
+var (
+	builder        map[string]Provider
+	buildlock      sync.RWMutex
+	providerFields []providerField
+)
 
 func init() {
 	builder = make(map[string]Provider)
+
+	t := reflect.TypeFor[SecretStoreProvider]()
+	providerFields = make([]providerField, 0, t.NumField())
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = f.Name
+		}
+		providerFields = append(providerFields, providerField{
+			name:  name,
+			index: i,
+		})
+	}
 }
 
 // Register a store backend type. Register panics if a
@@ -102,24 +131,29 @@ func GetProvider(s GenericStore) (Provider, error) {
 // getProviderName returns the name of the configured provider
 // or an error if the provider is not configured.
 func getProviderName(storeSpec *SecretStoreProvider) (string, error) {
-	storeBytes, err := json.Marshal(storeSpec)
-	if err != nil || storeBytes == nil {
-		return "", fmt.Errorf("failed to marshal store spec: %w", err)
+	if storeSpec == nil {
+		return "", fmt.Errorf("secret stores must only have exactly one backend specified, found %d", 0)
 	}
 
-	storeMap := make(map[string]any)
-	err = json.Unmarshal(storeBytes, &storeMap)
-	if err != nil {
-		return "", fmt.Errorf("failed to unmarshal store spec: %w", err)
+	v := reflect.ValueOf(storeSpec).Elem()
+	var foundName string
+	foundCount := 0
+	for _, pf := range providerFields {
+		fv := v.Field(pf.index)
+		if fv.Kind() == reflect.Pointer {
+			if fv.IsNil() {
+				continue
+			}
+		} else if fv.IsZero() {
+			continue
+		}
+		foundName = pf.name
+		foundCount++
 	}
 
-	if len(storeMap) != 1 {
-		return "", fmt.Errorf("secret stores must only have exactly one backend specified, found %d", len(storeMap))
+	if foundCount != 1 {
+		return "", fmt.Errorf("secret stores must only have exactly one backend specified, found %d", foundCount)
 	}
 
-	for k := range storeMap {
-		return k, nil
-	}
-
-	return "", errors.New("failed to find registered store backend")
+	return foundName, nil
 }

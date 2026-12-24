@@ -154,6 +154,8 @@ const (
 type Reconciler struct {
 	client.Client
 	SecretClient                       client.Client
+	ProviderClient                     client.Client
+	MetadataReader                     client.Reader
 	APIReader                          client.Reader
 	EnableSecretAPIReadOnCacheMismatch bool
 	Log                                logr.Logger
@@ -340,7 +342,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	targetCtx, targetSpan := tracing.Start(ctx, spanGetTargetSecret)
 	secretPartial := &metav1.PartialObjectMetadata{}
 	secretPartial.SetGroupVersionKind(v1.SchemeGroupVersion.WithKind("Secret"))
-	err = r.Get(targetCtx, client.ObjectKey{Name: secretName, Namespace: externalSecret.Namespace}, secretPartial)
+	secretKey := client.ObjectKey{Name: secretName, Namespace: externalSecret.Namespace}
+	err = r.secretMetadataReader().Get(targetCtx, secretKey, secretPartial)
+	if apierrors.IsNotFound(err) && externalSecret.Spec.Target.CreationPolicy == esv1.CreatePolicyMerge && r.MetadataReader != nil {
+		// CreationPolicy=Merge does not create the target Secret, so if the metadata cache
+		// has not observed a freshly created unmanaged Secret yet, verify directly once.
+		err = r.Get(targetCtx, secretKey, secretPartial)
+	}
 	if err != nil && !apierrors.IsNotFound(err) {
 		tracing.End(targetSpan, err)
 		log.Error(err, logErrorGetSecret, "secretName", secretName, "secretNamespace", externalSecret.Namespace)
@@ -1047,7 +1055,7 @@ func (r *Reconciler) deleteOrphanedSecrets(ctx context.Context, log logr.Logger,
 		}),
 		Namespace: externalSecret.Namespace,
 	}
-	if err := r.List(ctx, secretListPartial, listOpts); err != nil {
+	if err := r.secretMetadataReader().List(ctx, secretListPartial, listOpts); err != nil {
 		return err
 	}
 
@@ -1541,6 +1549,9 @@ func (r *Reconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, opt
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
 	}
+	if r.MetadataReader == nil {
+		r.MetadataReader = mgr.GetCache()
+	}
 	// Initialize informer manager only if generic targets are allowed
 	if r.AllowGenericTargets && r.informerManager == nil {
 		r.informerManager = NewInformerManager(ctx, mgr.GetCache(), r.Client, r.Log.WithName("informer-manager"))
@@ -1726,4 +1737,18 @@ func (r *Reconciler) findObjectsForSecret(ctx context.Context, secret client.Obj
 		}
 	}
 	return requests
+}
+
+func (r *Reconciler) providerClient() client.Client {
+	if r.ProviderClient != nil {
+		return r.ProviderClient
+	}
+	return r.Client
+}
+
+func (r *Reconciler) secretMetadataReader() client.Reader {
+	if r.MetadataReader != nil {
+		return r.MetadataReader
+	}
+	return r.Client
 }

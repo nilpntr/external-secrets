@@ -199,6 +199,18 @@ var rootCmd = &cobra.Command{
 			}
 		}
 
+		// When full Secret caching is disabled, wrap provider/store Secret reads with a
+		// bounded LRU cache validated against the manager's PartialObjectMetadata informer
+		// (started by WatchesMetadata(&v1.Secret{}) in the ExternalSecret controller).
+		providerClient := mgr.GetClient()
+		if !enableSecretsCache {
+			providerClient = ctrlcommon.NewSecretReadCacheClientWithMetadataReader(
+				mgr.GetClient(),
+				mgr.GetCache(),
+				ctrlcommon.DefaultSecretReadCacheMaxEntries,
+			)
+		}
+
 		if enableSecretStoreReconciler {
 			ssmetrics.SetUpMetrics()
 			if err = (&secretstore.StoreReconciler{
@@ -240,6 +252,7 @@ var rootCmd = &cobra.Command{
 		if err = (&externalsecret.Reconciler{
 			Client:                             mgr.GetClient(),
 			SecretClient:                       secretClient,
+			ProviderClient:                     providerClient,
 			EnableSecretAPIReadOnCacheMismatch: enableSecretAPIReadOnCacheMismatch,
 			Log:                                ctrl.Log.WithName("controllers").WithName("ExternalSecret"),
 			Scheme:                             mgr.GetScheme(),
@@ -258,6 +271,7 @@ var rootCmd = &cobra.Command{
 			psmetrics.SetUpMetrics()
 			if err = (&pushsecret.Reconciler{
 				Client:                    mgr.GetClient(),
+				ProviderClient:            providerClient,
 				Log:                       ctrl.Log.WithName("controllers").WithName("PushSecret"),
 				Scheme:                    mgr.GetScheme(),
 				ControllerClass:           controllerClass,
