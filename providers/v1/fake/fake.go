@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/tidwall/gjson"
 	corev1 "k8s.io/api/core/v1"
@@ -32,6 +33,8 @@ import (
 	"github.com/external-secrets/external-secrets/runtime/esutils"
 	"github.com/external-secrets/external-secrets/runtime/find"
 )
+
+var _ esv1.ConcurrentSecretsClient = &Provider{}
 
 var (
 	errMissingStore        = errors.New("missing store provider")
@@ -53,10 +56,71 @@ type Data struct {
 	Origin  SourceOrigin
 }
 type Config map[string]*Data
+
+type storeDBKey struct {
+	kind      string
+	namespace string
+	name      string
+}
+
+type storeEntry struct {
+	mu     sync.RWMutex
+	config Config
+}
+
 type Provider struct {
+	mu               sync.RWMutex
 	config           Config
-	database         map[string]Config
+	store            *storeEntry
+	database         map[storeDBKey]*storeEntry
 	validationResult *esv1.ValidationResult
+}
+
+func fakeStoreDBKey(store esv1.GenericStore) storeDBKey {
+	kind := store.GetKind()
+	if kind == "" {
+		switch store.(type) {
+		case *esv1.ClusterSecretStore:
+			kind = esv1.ClusterSecretStoreKind
+		default:
+			kind = esv1.SecretStoreKind
+		}
+	}
+	ns := store.GetNamespace()
+	if kind == esv1.ClusterSecretStoreKind {
+		ns = ""
+	}
+	return storeDBKey{
+		kind:      kind,
+		namespace: ns,
+		name:      store.GetName(),
+	}
+}
+
+func (p *Provider) readLock() (*sync.RWMutex, Config) {
+	if p.store != nil {
+		p.store.mu.RLock()
+		return &p.store.mu, p.store.config
+	}
+	p.mu.RLock()
+	return &p.mu, p.config
+}
+
+func (p *Provider) writeLock() (*sync.RWMutex, Config) {
+	if p.store != nil {
+		p.store.mu.Lock()
+		return &p.store.mu, p.store.config
+	}
+	p.mu.Lock()
+	if p.config == nil {
+		p.config = Config{}
+	}
+	return &p.mu, p.config
+}
+
+// SupportsConcurrentReads reports that Provider read methods are concurrency-safe.
+func (p *Provider) SupportsConcurrentReads() bool {
+	return true
 }
 
 // Capabilities returns the SecretsClient methods this provider implements.
@@ -73,35 +137,45 @@ func (p *Provider) Capabilities(_ esv1.GenericStore) esv1.SecretStoreFineCapabil
 }
 
 func (p *Provider) NewClient(_ context.Context, store esv1.GenericStore, _ client.Client, _ string) (esv1.SecretsClient, error) {
-	if p.database == nil {
-		p.database = make(map[string]Config)
-	}
 	c, err := getProvider(store)
 	if err != nil {
 		return nil, err
 	}
-	cfg := p.database[store.GetName()]
-	if cfg == nil {
-		cfg = Config{}
+
+	dbKey := fakeStoreDBKey(store)
+
+	p.mu.Lock()
+	if p.database == nil {
+		p.database = make(map[storeDBKey]*storeEntry)
 	}
+	entry := p.database[dbKey]
+	if entry == nil {
+		entry = &storeEntry{config: Config{}}
+		p.database[dbKey] = entry
+	}
+	p.mu.Unlock()
+
+	entry.mu.Lock()
 	// We want to remove any FakeSecretStore entry from memory
 	// this will ensure SecretStores can delete from memory.
-	for key, data := range cfg {
+	for key, data := range entry.config {
 		if data.Origin == FakeSecretStore {
-			delete(cfg, key)
+			delete(entry.config, key)
 		}
 	}
 	for _, data := range c.Data {
 		key := mapKey(data.Key, data.Version)
-		cfg[key] = &Data{
+		entry.config[key] = &Data{
 			Value:   data.Value,
 			Version: data.Version,
 			Origin:  FakeSecretStore,
 		}
 	}
-	p.database[store.GetName()] = cfg
+	entry.mu.Unlock()
+
 	return &Provider{
-		config:           cfg,
+		store:            entry,
+		config:           entry.config,
 		validationResult: c.ValidationResult,
 	}, nil
 }
@@ -122,15 +196,20 @@ func (p *Provider) DeleteSecret(_ context.Context, _ esv1.PushSecretRemoteRef) e
 }
 
 func (p *Provider) SecretExists(_ context.Context, ref esv1.PushSecretRemoteRef) (bool, error) {
-	_, ok := p.config[ref.GetRemoteKey()]
+	mu, cfg := p.readLock()
+	_, ok := cfg[ref.GetRemoteKey()]
+	mu.RUnlock()
 	return ok, nil
 }
 
 func (p *Provider) PushSecret(_ context.Context, secret *corev1.Secret, data esv1.PushSecretData) error {
 	value := secret.Data[data.GetSecretKey()]
-	currentData, ok := p.config[data.GetRemoteKey()]
+	mu, cfg := p.writeLock()
+	defer mu.Unlock()
+
+	currentData, ok := cfg[data.GetRemoteKey()]
 	if !ok {
-		p.config[data.GetRemoteKey()] = &Data{
+		cfg[data.GetRemoteKey()] = &Data{
 			Value:  string(value),
 			Origin: FakeSetSecret,
 		}
@@ -162,10 +241,13 @@ func (p *Provider) GetAllSecrets(_ context.Context, ref esv1.ExternalSecretFind)
 }
 
 func (p *Provider) collectMatchingSecrets(matcher *find.Matcher) map[string][]byte {
+	mu, cfg := p.readLock()
+	defer mu.RUnlock()
+
 	latestVersionMap := make(map[string]string)
 	dataMap := make(map[string][]byte)
 
-	for key, data := range p.config {
+	for key, data := range cfg {
 		originalKey := strings.TrimSuffix(key, data.Version)
 		if !matcher.MatchName(originalKey) {
 			continue
@@ -186,13 +268,17 @@ func (p *Provider) updateLatestVersion(originalKey string, data *Data, latestVer
 
 // GetSecret returns a single secret from the provider.
 func (p *Provider) GetSecret(_ context.Context, ref esv1.ExternalSecretDataRemoteRef) ([]byte, error) {
-	data, ok := p.config[mapKey(ref.Key, ref.Version)]
+	mu, cfg := p.readLock()
+	data, ok := cfg[mapKey(ref.Key, ref.Version)]
 	if !ok || data.Version != ref.Version {
+		mu.RUnlock()
 		return nil, esv1.NoSecretErr
 	}
+	valStr := data.Value
+	mu.RUnlock()
 
 	if ref.Property != "" {
-		val := gjson.Get(data.Value, ref.Property)
+		val := gjson.Get(valStr, ref.Property)
 		if !val.Exists() {
 			return nil, esv1.NoSecretErr
 		}
@@ -200,16 +286,11 @@ func (p *Provider) GetSecret(_ context.Context, ref esv1.ExternalSecretDataRemot
 		return []byte(val.String()), nil
 	}
 
-	return []byte(data.Value), nil
+	return []byte(valStr), nil
 }
 
 // GetSecretMap returns multiple k/v pairs from the provider.
 func (p *Provider) GetSecretMap(ctx context.Context, ref esv1.ExternalSecretDataRemoteRef) (map[string][]byte, error) {
-	ddata, ok := p.config[mapKey(ref.Key, ref.Version)]
-	if !ok || ddata.Version != ref.Version {
-		return nil, esv1.NoSecretErr
-	}
-
 	data, err := p.GetSecret(ctx, ref)
 	if err != nil {
 		return nil, err

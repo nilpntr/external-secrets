@@ -362,3 +362,17 @@ func TestWebhookSharedHTTPTransportReusesConnections(t *testing.T) {
 		t.Fatalf("expected shared transport to reuse TCP connection across clients: addr1=%s addr2=%s", remoteAddrs[0], remoteAddrs[1])
 	}
 }
+
+func TestWebHookSupportsConcurrentReadsDisabledForNTLM(t *testing.T) {
+	plain := &WebHook{provider: &webhook.Spec{URL: "https://example.com"}}
+	if !plain.SupportsConcurrentReads() {
+		t.Fatal("expected plain webhook to support concurrent reads")
+	}
+	ntlm := &WebHook{provider: &webhook.Spec{
+		URL:  "https://example.com",
+		Auth: &webhook.AuthorizationProtocol{NTLM: &webhook.NTLMProtocol{}},
+	}}
+	if ntlm.SupportsConcurrentReads() {
+		t.Fatal("expected NTLM webhook to disable concurrent reads")
+	}
+}

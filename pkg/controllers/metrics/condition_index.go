@@ -17,21 +17,28 @@ limitations under the License.
 package metrics
 
 import (
+	"math"
 	"slices"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// conditionIndex records, per resource, the label values of the series
-// published to one status condition gauge, grouped by condition and status.
-// It lets stale series be removed with an exact DeleteLabelValues instead of
-// scanning the gauge with DeletePartialMatch. A gauge is only written through
-// SetConditionSeries, DeleteConditionSeries and RemoveResourceMetrics, so the
-// two stay in sync.
+type conditionSeriesEntry struct {
+	lvs   []string
+	value float64
+}
+
+// conditionIndex records, per resource, the label values and last-set values of
+// the series published to one status condition gauge, grouped by condition and
+// status. It lets stale series be removed with an exact DeleteLabelValues instead
+// of scanning the gauge with DeletePartialMatch, and lets unchanged series skip
+// redundant Prometheus gauge lookups. A gauge is only written through
+// SetConditionSeries, ReplaceConditionSeries, DeleteConditionSeries and
+// RemoveResourceMetrics, so the two stay in sync.
 type conditionIndex struct {
 	mu      sync.Mutex
-	entries map[resourceKey]map[conditionKey][][]string
+	entries map[resourceKey]map[conditionKey][]conditionSeriesEntry
 }
 
 type resourceKey struct{ namespace, name string }
@@ -49,7 +56,7 @@ func indexOf(g *prometheus.GaugeVec) *conditionIndex {
 	if idx, ok := condIndexes.Load(g); ok {
 		return idx.(*conditionIndex)
 	}
-	idx, _ := condIndexes.LoadOrStore(g, &conditionIndex{entries: map[resourceKey]map[conditionKey][][]string{}})
+	idx, _ := condIndexes.LoadOrStore(g, &conditionIndex{entries: map[resourceKey]map[conditionKey][]conditionSeriesEntry{}})
 	return idx.(*conditionIndex)
 }
 
@@ -65,43 +72,134 @@ func labelValues(labels prometheus.Labels) []string {
 
 // SetConditionSeries sets a series and records it in the index. The gauge is
 // written under the index lock so a concurrent delete cannot run between the
-// write and the record.
+// write and the record. If the exact series is already recorded with the same
+// value, the Prometheus gauge update is skipped.
 func SetConditionSeries(g *prometheus.GaugeVec, labels prometheus.Labels, value float64) {
 	rk := resourceKey{namespace: labels["namespace"], name: labels["name"]}
 	ck := conditionKey{condition: labels["condition"], status: labels["status"]}
 	lvs := labelValues(labels)
+	setConditionSeriesLocked(g, rk, ck, lvs, value, false)
+}
+
+// SetConditionSeriesValues sets a series using pre-ordered label values (matching
+// ConditionMetricLabelNames), skipping the Prometheus update if unchanged.
+func SetConditionSeriesValues(g *prometheus.GaugeVec, namespace, name, condition, status string, lvs []string, value float64) {
+	rk := resourceKey{namespace: namespace, name: name}
+	ck := conditionKey{condition: condition, status: status}
+	setConditionSeriesLocked(g, rk, ck, lvs, value, true)
+}
+
+func setConditionSeriesLocked(g *prometheus.GaugeVec, rk resourceKey, ck conditionKey, lvs []string, value float64, cloneOnInsert bool) {
+	idx := indexOf(g)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	byCond := idx.entries[rk]
+	if byCond != nil {
+		entries := byCond[ck]
+		for i := range entries {
+			if slices.Equal(entries[i].lvs, lvs) {
+				if entries[i].value == value && !math.IsNaN(value) {
+					return
+				}
+				g.WithLabelValues(lvs...).Set(value)
+				entries[i].value = value
+				return
+			}
+		}
+	}
+
+	g.WithLabelValues(lvs...).Set(value)
+	if byCond == nil {
+		byCond = map[conditionKey][]conditionSeriesEntry{}
+		idx.entries[rk] = byCond
+	}
+	storedLvs := lvs
+	if cloneOnInsert {
+		storedLvs = slices.Clone(lvs)
+	}
+	byCond[ck] = append(byCond[ck], conditionSeriesEntry{
+		lvs:   storedLvs,
+		value: value,
+	})
+}
+
+// ReplaceConditionSeriesValues ensures that (namespace, name, condition, status)
+// has exactly one series with label values lvs and gauge value value, deleting
+// any other series for that (resource, condition, status). When it is already the
+// sole recorded series with the same value, it is a no-op.
+func ReplaceConditionSeriesValues(g *prometheus.GaugeVec, namespace, name, condition, status string, lvs []string, value float64) {
+	rk := resourceKey{namespace: namespace, name: name}
+	ck := conditionKey{condition: condition, status: status}
 
 	idx := indexOf(g)
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	g.With(labels).Set(value)
 
 	byCond := idx.entries[rk]
-	if byCond == nil {
-		byCond = map[conditionKey][][]string{}
-		idx.entries[rk] = byCond
-	}
-	for _, known := range byCond[ck] {
-		if slices.Equal(known, lvs) {
+	if byCond != nil {
+		entries := byCond[ck]
+		if len(entries) == 1 && slices.Equal(entries[0].lvs, lvs) {
+			if entries[0].value == value && !math.IsNaN(value) {
+				return
+			}
+			g.WithLabelValues(lvs...).Set(value)
+			entries[0].value = value
 			return
 		}
+		foundSame := false
+		sameValue := false
+		for _, entry := range entries {
+			if slices.Equal(entry.lvs, lvs) {
+				foundSame = true
+				sameValue = entry.value == value && !math.IsNaN(value)
+				continue
+			}
+			g.DeleteLabelValues(entry.lvs...)
+		}
+		if !foundSame || !sameValue {
+			g.WithLabelValues(lvs...).Set(value)
+		}
+		byCond[ck] = []conditionSeriesEntry{{
+			lvs:   slices.Clone(lvs),
+			value: value,
+		}}
+		return
 	}
-	byCond[ck] = append(byCond[ck], lvs)
+
+	g.WithLabelValues(lvs...).Set(value)
+	byCond = map[conditionKey][]conditionSeriesEntry{
+		ck: {{
+			lvs:   slices.Clone(lvs),
+			value: value,
+		}},
+	}
+	idx.entries[rk] = byCond
 }
 
 // DeleteConditionSeries removes every series of the resource with the
 // condition and status in baseLabels, whatever its other labels are, as
 // DeletePartialMatch(baseLabels) did.
 func DeleteConditionSeries(g *prometheus.GaugeVec, baseLabels prometheus.Labels) {
-	rk := resourceKey{namespace: baseLabels["namespace"], name: baseLabels["name"]}
-	ck := conditionKey{condition: baseLabels["condition"], status: baseLabels["status"]}
+	DeleteConditionSeriesKey(g, baseLabels["namespace"], baseLabels["name"], baseLabels["condition"], baseLabels["status"])
+}
+
+// DeleteConditionSeriesKey removes every series of the resource with the given
+// namespace, name, condition, and status.
+func DeleteConditionSeriesKey(g *prometheus.GaugeVec, namespace, name, condition, status string) {
+	rk := resourceKey{namespace: namespace, name: name}
+	ck := conditionKey{condition: condition, status: status}
 
 	idx := indexOf(g)
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	byCond := idx.entries[rk]
-	for _, lvs := range byCond[ck] {
-		g.DeleteLabelValues(lvs...)
+	entries, ok := byCond[ck]
+	if !ok {
+		return
+	}
+	for _, entry := range entries {
+		g.DeleteLabelValues(entry.lvs...)
 	}
 	delete(byCond, ck)
 	if len(byCond) == 0 {
@@ -118,8 +216,8 @@ func RemoveResourceMetrics(condition, reconcileDuration *prometheus.GaugeVec, na
 	idx := indexOf(condition)
 	idx.mu.Lock()
 	for _, series := range idx.entries[rk] {
-		for _, lvs := range series {
-			condition.DeleteLabelValues(lvs...)
+		for _, entry := range series {
+			condition.DeleteLabelValues(entry.lvs...)
 		}
 	}
 	delete(idx.entries, rk)

@@ -18,8 +18,6 @@ limitations under the License.
 package esmetrics
 
 import (
-	"maps"
-
 	"github.com/prometheus/client_golang/prometheus"
 	v1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -88,73 +86,49 @@ func SetUpMetrics() {
 
 // UpdateExternalSecretCondition is a function that updates the condition of an external secret.
 func UpdateExternalSecretCondition(es *esv1.ExternalSecret, condition *esv1.ExternalSecretStatusCondition, value float64) {
-	esInfo := make(map[string]string)
-	esInfo["name"] = es.Name
-	esInfo["namespace"] = es.Namespace
-	maps.Copy(esInfo, es.Labels)
-	conditionLabels := ctrlmetrics.RefineConditionMetricLabels(esInfo)
 	externalSecretCondition := GetGaugeVec(ExternalSecretStatusConditionKey)
-
-	// this allows us to delete metrics even when other labels (like helm annotations) have changed
-	baseLabels := prometheus.Labels{
-		"name":      es.Name,
-		"namespace": es.Namespace,
+	var lvsBuf [16]string
+	lvs := ctrlmetrics.ConditionLabelValues(lvsBuf[:0], es.Name, es.Namespace, string(condition.Type), string(condition.Status), es.Labels)
+	// When es.Labels overrides "name" or "namespace", keep index keys aligned with
+	// what SetConditionSeries records (the refined label values).
+	labelName, labelNamespace := es.Name, es.Namespace
+	if len(lvs) >= 2 && len(ctrlmetrics.ConditionMetricLabelNames) >= 2 &&
+		ctrlmetrics.ConditionMetricLabelNames[0] == "name" && ctrlmetrics.ConditionMetricLabelNames[1] == "namespace" {
+		labelName = lvs[0]
+		labelNamespace = lvs[1]
 	}
 
 	switch condition.Type {
 	case esv1.ExternalSecretDeleted:
 		// Remove condition=Ready metrics when the object gets deleted.
-		baseLabels["condition"] = string(esv1.ExternalSecretReady)
-		baseLabels["status"] = string(v1.ConditionFalse)
-		ctrlmetrics.DeleteConditionSeries(externalSecretCondition, baseLabels)
-
-		baseLabels["status"] = string(v1.ConditionTrue)
-		ctrlmetrics.DeleteConditionSeries(externalSecretCondition, baseLabels)
-		delete(baseLabels, "condition")
-		delete(baseLabels, "status")
+		ctrlmetrics.DeleteConditionSeriesKey(externalSecretCondition, es.Namespace, es.Name, string(esv1.ExternalSecretReady), string(v1.ConditionFalse))
+		ctrlmetrics.DeleteConditionSeriesKey(externalSecretCondition, es.Namespace, es.Name, string(esv1.ExternalSecretReady), string(v1.ConditionTrue))
 
 	case esv1.ExternalSecretReady:
 		// Remove condition=Deleted metrics when the object gets ready.
-		baseLabels["condition"] = string(esv1.ExternalSecretDeleted)
-		baseLabels["status"] = string(v1.ConditionFalse)
-		ctrlmetrics.DeleteConditionSeries(externalSecretCondition, baseLabels)
+		ctrlmetrics.DeleteConditionSeriesKey(externalSecretCondition, es.Namespace, es.Name, string(esv1.ExternalSecretDeleted), string(v1.ConditionFalse))
+		ctrlmetrics.DeleteConditionSeriesKey(externalSecretCondition, es.Namespace, es.Name, string(esv1.ExternalSecretDeleted), string(v1.ConditionTrue))
 
-		baseLabels["status"] = string(v1.ConditionTrue)
-		ctrlmetrics.DeleteConditionSeries(externalSecretCondition, baseLabels)
-		delete(baseLabels, "condition")
-		delete(baseLabels, "status")
-
-		// Toggle opposite Status to 0, but first delete any stale metrics with old labels
+		// Toggle opposite Status to 0, removing any stale series with old labels.
 		switch condition.Status {
 		case v1.ConditionFalse:
-			// delete any existing metrics with status True (regardless of other labels)
-			// condition is fixed to ExternalSecretReady because other statuses were already handled above.
-			baseLabels["condition"] = string(esv1.ExternalSecretReady)
-			baseLabels["status"] = string(v1.ConditionTrue)
-			ctrlmetrics.DeleteConditionSeries(externalSecretCondition, baseLabels)
-			delete(baseLabels, "condition")
-			delete(baseLabels, "status")
-
-			// Set the metric with current labels
-			ctrlmetrics.SetConditionSeries(externalSecretCondition, ctrlmetrics.RefineLabels(conditionLabels,
-				map[string]string{
-					"condition": string(esv1.ExternalSecretReady),
-					"status":    string(v1.ConditionTrue),
-				}), 0)
+			var oppBuf [16]string
+			oppLvs := ctrlmetrics.ConditionLabelValues(oppBuf[:0], es.Name, es.Namespace, string(esv1.ExternalSecretReady), string(v1.ConditionTrue), es.Labels)
+			if labelName == es.Name && labelNamespace == es.Namespace {
+				ctrlmetrics.ReplaceConditionSeriesValues(externalSecretCondition, labelNamespace, labelName, string(esv1.ExternalSecretReady), string(v1.ConditionTrue), oppLvs, 0)
+			} else {
+				ctrlmetrics.DeleteConditionSeriesKey(externalSecretCondition, es.Namespace, es.Name, string(esv1.ExternalSecretReady), string(v1.ConditionTrue))
+				ctrlmetrics.SetConditionSeriesValues(externalSecretCondition, labelNamespace, labelName, string(esv1.ExternalSecretReady), string(v1.ConditionTrue), oppLvs, 0)
+			}
 		case v1.ConditionTrue:
-			// delete any existing metrics with status False (regardless of other labels)
-			baseLabels["condition"] = string(esv1.ExternalSecretReady)
-			baseLabels["status"] = string(v1.ConditionFalse)
-			ctrlmetrics.DeleteConditionSeries(externalSecretCondition, baseLabels)
-			delete(baseLabels, "condition")
-			delete(baseLabels, "status")
-
-			// finally, set the metric with current labels
-			ctrlmetrics.SetConditionSeries(externalSecretCondition, ctrlmetrics.RefineLabels(conditionLabels,
-				map[string]string{
-					"condition": string(esv1.ExternalSecretReady),
-					"status":    string(v1.ConditionFalse),
-				}), 0)
+			var oppBuf [16]string
+			oppLvs := ctrlmetrics.ConditionLabelValues(oppBuf[:0], es.Name, es.Namespace, string(esv1.ExternalSecretReady), string(v1.ConditionFalse), es.Labels)
+			if labelName == es.Name && labelNamespace == es.Namespace {
+				ctrlmetrics.ReplaceConditionSeriesValues(externalSecretCondition, labelNamespace, labelName, string(esv1.ExternalSecretReady), string(v1.ConditionFalse), oppLvs, 0)
+			} else {
+				ctrlmetrics.DeleteConditionSeriesKey(externalSecretCondition, es.Namespace, es.Name, string(esv1.ExternalSecretReady), string(v1.ConditionFalse))
+				ctrlmetrics.SetConditionSeriesValues(externalSecretCondition, labelNamespace, labelName, string(esv1.ExternalSecretReady), string(v1.ConditionFalse), oppLvs, 0)
+			}
 		case v1.ConditionUnknown:
 			break
 		default:
@@ -165,11 +139,7 @@ func UpdateExternalSecretCondition(es *esv1.ExternalSecret, condition *esv1.Exte
 		break
 	}
 
-	ctrlmetrics.SetConditionSeries(externalSecretCondition, ctrlmetrics.RefineLabels(conditionLabels,
-		map[string]string{
-			"condition": string(condition.Type),
-			"status":    string(condition.Status),
-		}), value)
+	ctrlmetrics.SetConditionSeriesValues(externalSecretCondition, labelNamespace, labelName, string(condition.Type), string(condition.Status), lvs, value)
 }
 
 // GetCounterVec returns the counter vec for the given key.

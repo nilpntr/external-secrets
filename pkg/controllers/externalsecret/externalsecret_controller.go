@@ -19,6 +19,8 @@ package externalsecret
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -180,7 +182,10 @@ type Reconciler struct {
 	// StatusRefreshFlushInterval is how old the persisted status.refreshTime may get before a refresh
 	// that changed nothing else writes it again. Zero writes it on every refresh.
 	StatusRefreshFlushInterval time.Duration
-	recorder                   record.EventRecorder
+	// ProviderCoalesceTTL is the maximum age of a coalesced provider read response shared across
+	// ExternalSecrets. Zero disables coalescing.
+	ProviderCoalesceTTL time.Duration
+	recorder            record.EventRecorder
 
 	// informerManager manages dynamic informers for generic targets
 	informerManager InformerManager
@@ -191,6 +196,10 @@ type Reconciler struct {
 	// unpersistedRefreshes holds an unpersistedRefresh for each ExternalSecret whose last refresh is
 	// newer than its persisted status.refreshTime, keyed by types.NamespacedName.
 	unpersistedRefreshes sync.Map
+
+	// noOpSnapshots caches the last verified no-op Secret state per ExternalSecret so unchanged
+	// periodic refreshes can skip updateSecret.
+	noOpSnapshots sync.Map
 
 	// ownerIndexEnabled is true if MetadataReader can list Secrets by indexSecretOwnerField.
 	ownerIndexEnabled bool
@@ -222,6 +231,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	defer func() {
 		if err != nil {
 			r.unpersistedRefreshes.Delete(req.NamespacedName)
+			r.noOpSnapshots.Delete(req.NamespacedName)
 		}
 	}()
 
@@ -231,6 +241,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		if apierrors.IsNotFound(err) {
 			r.supersededVersions.Delete(req.NamespacedName)
 			r.unpersistedRefreshes.Delete(req.NamespacedName)
+			r.noOpSnapshots.Delete(req.NamespacedName)
 
 			// NOTE: this does not actually set the condition on the ExternalSecret, because it does not exist
 			//       this is a hack to disable metrics for deleted ExternalSecrets, see:
@@ -255,6 +266,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	if !externalSecret.GetDeletionTimestamp().IsZero() {
 		r.supersededVersions.Delete(req.NamespacedName)
 		r.unpersistedRefreshes.Delete(req.NamespacedName)
+		r.noOpSnapshots.Delete(req.NamespacedName)
 
 		// Always attempt cleanup to handle edge case where finalizer might be removed externally
 		if err := r.cleanupManagedSecrets(ctx, log, externalSecret); err != nil {
@@ -295,7 +307,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	readVersion := externalSecret.ResourceVersion
 
 	// if extended metrics is enabled, refine the time series vector
-	resourceLabels = ctrlmetrics.RefineLabels(resourceLabels, externalSecret.Labels)
+	if ctrlmetrics.ExtendedMetricLabelsEnabled() && len(externalSecret.Labels) > 0 {
+		resourceLabels = ctrlmetrics.RefineLabels(resourceLabels, externalSecret.Labels)
+	}
 
 	// skip this ExternalSecret if it uses any (Cluster) SecretStore not managed by this controller
 	skip, err := shouldSkipUnmanagedStore(ctx, req.Namespace, r, externalSecret)
@@ -331,6 +345,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	if isGenericTarget(externalSecret) {
 		// generic targets persist every refresh, drop what a previous Secret target left behind.
 		r.unpersistedRefreshes.Delete(req.NamespacedName)
+		r.noOpSnapshots.Delete(req.NamespacedName)
 
 		// update the status of the ExternalSecret when this function returns, if needed
 		currentStatus := *externalSecret.Status.DeepCopy()
@@ -449,7 +464,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	//     - it exists
 	//     - it has the correct "managed" label
 	//     - it has the correct "data-hash" annotation
-	if !r.shouldRefresh(externalSecret) && isSecretValid(existingSecret, externalSecret) {
+	secretValid := isSecretValid(existingSecret, externalSecret)
+	if !r.shouldRefresh(externalSecret) && secretValid {
 		log.V(1).Info("skipping refresh")
 		outcome = tracing.OutcomeSkipped
 		return r.getRequeueResult(externalSecret), nil
@@ -502,14 +518,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	}()
 
 	// retrieve the provider secret data.
-	dataMap, err := r.GetProviderSecretData(ctx, externalSecret)
+	fetchCtx, fetchTracker := r.providerFetchContext(ctx, externalSecret, existingSecret.UID != "", secretValid, start)
+	dataMap, err := r.GetProviderSecretData(fetchCtx, externalSecret)
 	if err != nil {
 		r.markAsFailed(msgErrorGetSecretData, err, externalSecret, syncCallsError.With(resourceLabels), esv1.ConditionReasonSecretSyncedError)
 		return ctrl.Result{}, err
 	}
+	refreshTime := effectiveRefreshTime(start, fetchTracker)
 
 	// if no data was found we can delete the secret if needed.
 	if len(dataMap) == 0 {
+		r.noOpSnapshots.Delete(req.NamespacedName)
 		switch externalSecret.Spec.Target.DeletionPolicy {
 		// delete secret and return early.
 		case esv1.DeletionPolicyDelete:
@@ -544,13 +563,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 				r.recorder.Event(externalSecret, v1.EventTypeNormal, esv1.ReasonDeleted, eventDeleted)
 			}
 
-			r.markAsDone(externalSecret, start, log, esv1.ConditionReasonSecretDeleted, msgDeleted)
+			r.markAsDone(externalSecret, refreshTime, log, esv1.ConditionReasonSecretDeleted, msgDeleted)
 			outcome = tracing.OutcomeDeleted
 			return r.getRequeueResult(externalSecret), nil
 		// In case provider secrets don't exist the kubernetes secret will be kept as-is.
 		case esv1.DeletionPolicyRetain:
-			r.markAsDone(externalSecret, start, log, esv1.ConditionReasonSecretSynced, msgSyncedRetain)
-			r.coalesceRefreshTime(externalSecret, currentStatus, start)
+			r.markAsDone(externalSecret, refreshTime, log, esv1.ConditionReasonSecretSynced, msgSyncedRetain)
+			r.coalesceRefreshTime(externalSecret, currentStatus, refreshTime)
 			outcome = tracing.OutcomeSynced
 			return r.getRequeueResult(externalSecret), nil
 		// noop, handled below
@@ -613,53 +632,100 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		return validateSecretCandidate(secret)
 	}
 
+	var (
+		canUseNoOpSnapshot bool
+		currentRV          string
+		dataDigest         [32]byte
+		skippedUpdate      bool
+	)
+	if existingSecret.UID != "" &&
+		existingSecret.ResourceVersion != "" &&
+		externalSecret.Spec.Target.CreationPolicy != esv1.CreatePolicyNone &&
+		len(dataMap) > 0 &&
+		secretValid &&
+		templateIsDeterministic(externalSecret.Spec.Target.Template) {
+		canUseNoOpSnapshot = true
+		currentRV = ctrlutil.GetResourceVersion(externalSecret.ObjectMeta)
+		dataDigest = hashSecretDataMap(dataMap)
+		if externalSecret.Status.SyncedResourceVersion == currentRV {
+			if val, ok := r.noOpSnapshots.Load(req.NamespacedName); ok {
+				snap := val.(noOpSnapshot)
+				if snap.esUID == externalSecret.UID &&
+					snap.esGen == externalSecret.Generation &&
+					snap.syncedRV == currentRV &&
+					snap.secretUID == existingSecret.UID &&
+					snap.secretRV == existingSecret.ResourceVersion &&
+					snap.dataDigest == dataDigest {
+					skippedUpdate = true
+				}
+			}
+		}
+	}
+
 	// secretMutated is true if the target secret was created or updated
 	secretMutated := false
-	switch externalSecret.Spec.Target.CreationPolicy {
-	case esv1.CreatePolicyNone:
-		log.V(1).Info("secret creation skipped due to CreationPolicy=None")
+	if skippedUpdate {
+		if externalSecret.Spec.Target.CreationPolicy == esv1.CreatePolicyOwner {
+			orphansCtx, orphansSpan := tracing.Start(ctx, spanDeleteOrphans)
+			err = r.deleteOrphanedSecrets(orphansCtx, log, externalSecret, secretName)
+			tracing.End(orphansSpan, err)
+			if err != nil {
+				r.markAsFailed(msgErrorDeleteOrphaned, ctrlutil.Safe(err), externalSecret, syncCallsError.With(resourceLabels), esv1.ConditionReasonSecretSyncedError)
+				return ctrl.Result{}, err
+			}
+		}
+		_, writeSpan := startWriteSpan(ctx, writeOpNoop)
+		tracing.End(writeSpan, nil)
+		externalSecret.Status.Binding = v1.LocalObjectReference{Name: secretName}
 		err = nil
-	case esv1.CreatePolicyMerge:
-		// update the secret, if it exists
-		if existingSecret.UID != "" {
-			secretMutated, err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
-		} else {
-			// if the secret does not exist, we wait until the next refresh interval
-			// rather than returning an error which would requeue immediately
-			r.markAsDone(externalSecret, start, log, esv1.ConditionReasonSecretMissing, msgMissing)
-			outcome = tracing.OutcomeSkipped
-			return r.getRequeueResult(externalSecret), nil
-		}
-	case esv1.CreatePolicyOrphan, esv1.CreatePolicyCreateOrMerge:
-		// create the secret if it does not exist, otherwise update it.
-		// CreateOrMerge behaves like Orphan here (create-or-update, no
-		// ownerReference); it differs only in that ApplyTemplate keeps existing
-		// keys for it (see externalsecret_controller_template.go).
-		if existingSecret.UID == "" {
-			secretMutated = true
-			err = r.createSecret(ctx, mutationFunc, externalSecret, secretName)
-		} else {
-			// if the secret exists, we should update it
-			secretMutated, err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
-		}
-	case esv1.CreatePolicyOwner:
-		// we may have orphaned secrets to clean up,
-		// for example, if the target secret name was changed
-		orphansCtx, orphansSpan := tracing.Start(ctx, spanDeleteOrphans)
-		err = r.deleteOrphanedSecrets(orphansCtx, log, externalSecret, secretName)
-		tracing.End(orphansSpan, err)
-		if err != nil {
-			r.markAsFailed(msgErrorDeleteOrphaned, ctrlutil.Safe(err), externalSecret, syncCallsError.With(resourceLabels), esv1.ConditionReasonSecretSyncedError)
-			return ctrl.Result{}, err
-		}
+	} else {
+		r.noOpSnapshots.Delete(req.NamespacedName)
+		switch externalSecret.Spec.Target.CreationPolicy {
+		case esv1.CreatePolicyNone:
+			log.V(1).Info("secret creation skipped due to CreationPolicy=None")
+			err = nil
+		case esv1.CreatePolicyMerge:
+			// update the secret, if it exists
+			if existingSecret.UID != "" {
+				secretMutated, err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
+			} else {
+				// if the secret does not exist, we wait until the next refresh interval
+				// rather than returning an error which would requeue immediately
+				r.markAsDone(externalSecret, refreshTime, log, esv1.ConditionReasonSecretMissing, msgMissing)
+				outcome = tracing.OutcomeSkipped
+				return r.getRequeueResult(externalSecret), nil
+			}
+		case esv1.CreatePolicyOrphan, esv1.CreatePolicyCreateOrMerge:
+			// create the secret if it does not exist, otherwise update it.
+			// CreateOrMerge behaves like Orphan here (create-or-update, no
+			// ownerReference); it differs only in that ApplyTemplate keeps existing
+			// keys for it (see externalsecret_controller_template.go).
+			if existingSecret.UID == "" {
+				secretMutated = true
+				err = r.createSecret(ctx, mutationFunc, externalSecret, secretName)
+			} else {
+				// if the secret exists, we should update it
+				secretMutated, err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
+			}
+		case esv1.CreatePolicyOwner:
+			// we may have orphaned secrets to clean up,
+			// for example, if the target secret name was changed
+			orphansCtx, orphansSpan := tracing.Start(ctx, spanDeleteOrphans)
+			err = r.deleteOrphanedSecrets(orphansCtx, log, externalSecret, secretName)
+			tracing.End(orphansSpan, err)
+			if err != nil {
+				r.markAsFailed(msgErrorDeleteOrphaned, ctrlutil.Safe(err), externalSecret, syncCallsError.With(resourceLabels), esv1.ConditionReasonSecretSyncedError)
+				return ctrl.Result{}, err
+			}
 
-		// create the secret, if it does not exist
-		if existingSecret.UID == "" {
-			secretMutated = true
-			err = r.createSecret(ctx, mutationFunc, externalSecret, secretName)
-		} else {
-			// if the secret exists, we should update it
-			secretMutated, err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
+			// create the secret, if it does not exist
+			if existingSecret.UID == "" {
+				secretMutated = true
+				err = r.createSecret(ctx, mutationFunc, externalSecret, secretName)
+			} else {
+				// if the secret exists, we should update it
+				secretMutated, err = r.updateSecret(ctx, log, existingSecret, mutationFunc, externalSecret, secretName)
+			}
 		}
 	}
 	if err != nil {
@@ -704,9 +770,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		return ctrl.Result{}, err
 	}
 
-	r.markAsDone(externalSecret, start, log, esv1.ConditionReasonSecretSynced, msgSynced)
+	if !secretMutated && canUseNoOpSnapshot && !skippedUpdate {
+		r.noOpSnapshots.Store(req.NamespacedName, noOpSnapshot{
+			esUID:      externalSecret.UID,
+			esGen:      externalSecret.Generation,
+			syncedRV:   currentRV,
+			secretUID:  existingSecret.UID,
+			secretRV:   existingSecret.ResourceVersion,
+			dataDigest: dataDigest,
+		})
+	}
+
+	r.markAsDone(externalSecret, refreshTime, log, esv1.ConditionReasonSecretSynced, msgSynced)
 	if !secretMutated {
-		r.coalesceRefreshTime(externalSecret, currentStatus, start)
+		r.coalesceRefreshTime(externalSecret, currentStatus, refreshTime)
 	}
 	outcome = tracing.OutcomeSynced
 	return r.getRequeueResult(externalSecret), nil
@@ -749,11 +826,14 @@ func (r *Reconciler) reconcileGenericTarget(
 		return r.getRequeueResult(externalSecret), nil
 	}
 
-	dataMap, err := r.GetProviderSecretData(ctx, externalSecret)
+	genericExists := existing != nil && existing.GetUID() != ""
+	fetchCtx, fetchTracker := r.providerFetchContext(ctx, externalSecret, genericExists, valid, start)
+	dataMap, err := r.GetProviderSecretData(fetchCtx, externalSecret)
 	if err != nil {
 		r.markAsFailed(msgErrorGetSecretData, err, externalSecret, syncCallsError.With(resourceLabels), esv1.ConditionReasonResourceSyncedError)
 		return ctrl.Result{}, err
 	}
+	refreshTime := effectiveRefreshTime(start, fetchTracker)
 
 	if len(dataMap) == 0 {
 		switch externalSecret.Spec.Target.DeletionPolicy {
@@ -775,12 +855,12 @@ func (r *Reconciler) reconcileGenericTarget(
 				return ctrl.Result{}, err
 			}
 
-			r.markAsDone(externalSecret, start, log, esv1.ConditionReasonResourceDeleted, msgDeleted)
+			r.markAsDone(externalSecret, refreshTime, log, esv1.ConditionReasonResourceDeleted, msgDeleted)
 			*outcome = tracing.OutcomeDeleted
 			return r.getRequeueResult(externalSecret), nil
 
 		case esv1.DeletionPolicyRetain:
-			r.markAsDone(externalSecret, start, log, esv1.ConditionReasonResourceSynced, msgSyncedRetain)
+			r.markAsDone(externalSecret, refreshTime, log, esv1.ConditionReasonResourceSynced, msgSyncedRetain)
 			*outcome = tracing.OutcomeSynced
 			return r.getRequeueResult(externalSecret), nil
 
@@ -819,7 +899,7 @@ func (r *Reconciler) reconcileGenericTarget(
 	case esv1.CreatePolicyMerge:
 		// for Merge policy, only update if resource exists
 		if existing == nil || existing.GetUID() == "" {
-			r.markAsDone(externalSecret, start, log, esv1.ConditionReasonResourceMissing, "resource will not be created due to CreationPolicy=Merge")
+			r.markAsDone(externalSecret, refreshTime, log, esv1.ConditionReasonResourceMissing, "resource will not be created due to CreationPolicy=Merge")
 			*outcome = tracing.OutcomeSkipped
 			return r.getRequeueResult(externalSecret), nil
 		}
@@ -877,9 +957,215 @@ func (r *Reconciler) reconcileGenericTarget(
 		}
 	}
 
-	r.markAsDone(externalSecret, start, log, esv1.ConditionReasonResourceSynced, msgSynced)
+	r.markAsDone(externalSecret, refreshTime, log, esv1.ConditionReasonResourceSynced, msgSynced)
 	*outcome = tracing.OutcomeSynced
 	return r.getRequeueResult(externalSecret), nil
+}
+
+type noOpSnapshot struct {
+	esUID      types.UID
+	esGen      int64
+	syncedRV   string
+	secretUID  types.UID
+	secretRV   string
+	dataDigest [32]byte
+}
+
+func (r *Reconciler) providerFetchContext(
+	ctx context.Context,
+	es *esv1.ExternalSecret,
+	targetExists bool,
+	targetValid bool,
+	start time.Time,
+) (context.Context, *esutils.FetchTimestampTracker) {
+	if r.ProviderCoalesceTTL <= 0 {
+		return ctx, nil
+	}
+	tracker := &esutils.FetchTimestampTracker{}
+	freshness := r.computeProviderFetchFreshness(es, targetExists, targetValid, start)
+	return esutils.WithRequestFreshness(ctx, freshness, tracker), tracker
+}
+
+func (r *Reconciler) computeProviderFetchFreshness(
+	es *esv1.ExternalSecret,
+	targetExists bool,
+	targetValid bool,
+	start time.Time,
+) esutils.RequestFreshness {
+	live := esutils.RequestFreshness{
+		NotBefore:      start,
+		MaxAge:         0,
+		ReconcileStart: start,
+	}
+	if r.ProviderCoalesceTTL <= 0 {
+		return live
+	}
+	if es.Spec.RefreshPolicy == esv1.RefreshPolicyCreatedOnce ||
+		es.Spec.RefreshPolicy == esv1.RefreshPolicyOnChange {
+		return live
+	}
+	if es.Status.SyncedResourceVersion != "" &&
+		es.Status.SyncedResourceVersion != ctrlutil.GetResourceVersion(es.ObjectMeta) {
+		return live
+	}
+	if es.Status.SyncedResourceVersion != "" && (!targetExists || !targetValid) {
+		return live
+	}
+	if readyCond := esv1.GetExternalSecretCondition(es.Status, esv1.ExternalSecretReady); readyCond != nil && readyCond.Status == v1.ConditionFalse {
+		return live
+	}
+	refreshInterval := r.RequeueInterval
+	if refreshInterval <= 0 {
+		refreshInterval = time.Hour
+	}
+	if es.Spec.RefreshInterval != nil {
+		refreshInterval = es.Spec.RefreshInterval.Duration
+	}
+	if refreshInterval <= 0 {
+		return live
+	}
+	window := min(r.ProviderCoalesceTTL, refreshInterval/5)
+	if window <= 0 {
+		return live
+	}
+	return esutils.RequestFreshness{
+		NotBefore:      start.Add(-window),
+		MaxAge:         window,
+		ReconcileStart: start,
+	}
+}
+
+func effectiveRefreshTime(start time.Time, tracker *esutils.FetchTimestampTracker) time.Time {
+	if earliest := tracker.Earliest(); !earliest.IsZero() && earliest.Before(start) {
+		return earliest
+	}
+	return start
+}
+
+func hashSecretDataMap(dataMap map[string][]byte) [32]byte {
+	var stackKeys [16]string
+	var keys []string
+	if len(dataMap) <= len(stackKeys) {
+		keys = stackKeys[:0]
+	} else {
+		keys = make([]string, 0, len(dataMap))
+	}
+	for k := range dataMap {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	h := sha256.New()
+	var lenBuf [8]byte
+	var keyBuf [256]byte
+	for _, k := range keys {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(k)))
+		h.Write(lenBuf[:])
+		for off := 0; off < len(k); {
+			n := copy(keyBuf[:], k[off:])
+			h.Write(keyBuf[:n])
+			off += n
+		}
+		v := dataMap[k]
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(v)))
+		h.Write(lenBuf[:])
+		h.Write(v)
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+var nonDeterministicTemplateFuncs = map[string]struct{}{
+	"now":                       {},
+	"date":                      {},
+	"dateInZone":                {},
+	"date_in_zone":              {},
+	"dateModify":                {},
+	"date_modify":               {},
+	"mustDateModify":            {},
+	"must_date_modify":          {},
+	"htmlDate":                  {},
+	"htmlDateInZone":            {},
+	"duration":                  {},
+	"durationRound":             {},
+	"unixEpoch":                 {},
+	"ago":                       {},
+	"randAlphaNum":              {},
+	"randAlpha":                 {},
+	"randNumeric":               {},
+	"randAscii":                 {},
+	"randBytes":                 {},
+	"randInt":                   {},
+	"shuffle":                   {},
+	"uuidv4":                    {},
+	"genPrivateKey":             {},
+	"genCA":                     {},
+	"genCAWithKey":              {},
+	"genSelfSignedCert":         {},
+	"genSelfSignedCertWithKey":  {},
+	"genSignedCert":             {},
+	"genSignedCertWithKey":      {},
+	"buildCustomCert":           {},
+	"derivePassword":            {},
+	"bcrypt":                    {},
+	"htpasswd":                  {},
+	"encryptAES":                {},
+	"decryptAES":                {},
+	"pemToPkcs12":               {},
+	"pemToPkcs12Pass":           {},
+	"fullPemToPkcs12":           {},
+	"fullPemToPkcs12Pass":       {},
+	"pemTruststoreToPKCS12":     {},
+	"pemTruststoreToPKCS12Pass": {},
+}
+
+func templateIsDeterministic(tpl *esv1.ExternalSecretTemplate) bool {
+	if tpl == nil {
+		return true
+	}
+	if tpl.EngineVersion != "" && tpl.EngineVersion != esv1.TemplateEngineV2 {
+		return false
+	}
+	if len(tpl.TemplateFrom) > 0 {
+		return false
+	}
+	for _, s := range tpl.Data {
+		if templateStringHasNonDeterministicFunc(s) {
+			return false
+		}
+	}
+	for _, s := range tpl.Metadata.Labels {
+		if templateStringHasNonDeterministicFunc(s) {
+			return false
+		}
+	}
+	for _, s := range tpl.Metadata.Annotations {
+		if templateStringHasNonDeterministicFunc(s) {
+			return false
+		}
+	}
+	return true
+}
+
+func templateStringHasNonDeterministicFunc(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isTemplateIdentByte(s[i]) {
+			continue
+		}
+		start := i
+		for i < len(s) && isTemplateIdentByte(s[i]) {
+			i++
+		}
+		if _, nonDet := nonDeterministicTemplateFuncs[s[start:i]]; nonDet {
+			return true
+		}
+	}
+	return false
+}
+
+func isTemplateIdentByte(b byte) bool {
+	return b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
 }
 
 // getRequeueResult create a result with requeueAfter based on the ExternalSecret refresh interval.

@@ -50,14 +50,99 @@ const (
 	sharedTransportMaxIdleConns        = 256
 	sharedTransportMaxIdleConnsPerHost = 64
 	maxCachedCATransports              = 64
+
+	webhookTemplateCacheMaxEntries = 1024
+	webhookTemplateCacheMaxBytes   = 16 * 1024
 )
 
 var (
 	defaultTransportMu     sync.Mutex
 	sharedDefaultTransport *http.Transport
 
-	caTransportCache = newCATransportLRU(maxCachedCATransports)
+	caTransportCache     = newCATransportLRU(maxCachedCATransports)
+	webhookTemplateCache = newWebhookTemplateLRU(webhookTemplateCacheMaxEntries, webhookTemplateCacheMaxBytes)
 )
+
+type webhookTemplateCacheEntry struct {
+	source string
+	tmpl   *tpl.Template
+}
+
+type webhookTemplateLRU struct {
+	maxEntries int
+	maxBytes   int
+	mu         sync.Mutex
+	lru        *list.List
+	entries    map[string]*list.Element
+}
+
+func newWebhookTemplateLRU(maxEntries, maxBytes int) *webhookTemplateLRU {
+	return &webhookTemplateLRU{
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+		lru:        list.New(),
+		entries:    make(map[string]*list.Element),
+	}
+}
+
+func parseWebhookTemplate(src string) (*tpl.Template, error) {
+	t := tpl.New("webhooktemplate")
+	if funcs := template.FuncsFor(src); len(funcs) > 0 {
+		t = t.Funcs(funcs)
+	}
+	return t.Parse(src)
+}
+
+func (c *webhookTemplateLRU) getOrParse(src string) (*tpl.Template, error) {
+	if c.maxEntries <= 0 || len(src) > c.maxBytes {
+		return parseWebhookTemplate(src)
+	}
+
+	c.mu.Lock()
+	if elem, ok := c.entries[src]; ok {
+		c.lru.MoveToFront(elem)
+		parsed := elem.Value.(*webhookTemplateCacheEntry).tmpl
+		c.mu.Unlock()
+		return parsed, nil
+	}
+	c.mu.Unlock()
+
+	parsed, err := parseWebhookTemplate(src)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if elem, ok := c.entries[src]; ok {
+		c.lru.MoveToFront(elem)
+		existing := elem.Value.(*webhookTemplateCacheEntry).tmpl
+		c.mu.Unlock()
+		return existing, nil
+	}
+	elem := c.lru.PushFront(&webhookTemplateCacheEntry{
+		source: src,
+		tmpl:   parsed,
+	})
+	c.entries[src] = elem
+	for c.lru.Len() > c.maxEntries {
+		back := c.lru.Back()
+		if back == nil {
+			break
+		}
+		entry := back.Value.(*webhookTemplateCacheEntry)
+		delete(c.entries, entry.source)
+		c.lru.Remove(back)
+	}
+	c.mu.Unlock()
+
+	return parsed, nil
+}
+
+func (c *webhookTemplateLRU) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lru.Len()
+}
 
 type caTransportEntry struct {
 	key       [32]byte
@@ -160,12 +245,17 @@ func getSharedDefaultTransport() (*http.Transport, error) {
 // Webhook implements functionality to interact with webhook endpoints
 // to retrieve and push secrets.
 type Webhook struct {
-	Kube          client.Client
-	Namespace     string
-	StoreKind     string
-	HTTP          *http.Client
-	EnforceLabels bool
-	ClusterScoped bool
+	Kube             client.Client
+	Namespace        string
+	StoreKind        string
+	HTTP             *http.Client
+	EnforceLabels    bool
+	ClusterScoped    bool
+	EnableCoalescing bool
+
+	caHash    [32]byte
+	hasCAHash bool
+	coalescer *webhookCoalescer
 }
 
 func (w *Webhook) getStoreSecret(ctx context.Context, ref esmeta.SecretKeySelector) (*corev1.Secret, error) {
@@ -485,8 +575,8 @@ func (w *Webhook) PushWebhookData(ctx context.Context, provider *Spec, data []by
 	return nil
 }
 
-func (w *Webhook) executeRequest(ctx context.Context, provider *Spec, data []byte, url, method string, rawData map[string]map[string]string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(data))
+func (w *Webhook) executeRequest(ctx context.Context, provider *Spec, data []byte, reqURL, method string, rawData map[string]map[string]string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -505,6 +595,61 @@ func (w *Webhook) executeRequest(ctx context.Context, provider *Spec, data []byt
 		}
 	}
 
+	if w.EnableCoalescing && method == http.MethodGet {
+		if freshness, tracker, ok := esutils.RequestFreshnessFromContext(ctx); ok {
+			coalescer := w.coalescer
+			if coalescer == nil {
+				coalescer = defaultWebhookCoalescer
+			}
+			key := coalescer.computeKey(method, reqURL, req.Header, data, w, provider)
+			if freshness.MaxAge > 0 {
+				body, startedAt, err := coalescer.do(ctx, key, freshness, func() ([]byte, error) {
+					return w.doCoalescedHTTPRequest(ctx, req, data, provider)
+				})
+				if err != nil {
+					return nil, err
+				}
+				tracker.Record(startedAt)
+				return body, nil
+			}
+			startedAt, myEpoch := coalescer.beginLive(key)
+			body, err := w.doHTTPRequest(req)
+			coalescer.finishLive(key, startedAt, myEpoch, body, err)
+			if err != nil {
+				return nil, err
+			}
+			tracker.Record(startedAt)
+			return body, nil
+		}
+	}
+
+	return w.doHTTPRequest(req)
+}
+
+func (w *Webhook) doCoalescedHTTPRequest(callerCtx context.Context, req *http.Request, data []byte, provider *Spec) ([]byte, error) {
+	reqCtx := context.WithoutCancel(callerCtx)
+	if provider != nil && provider.Timeout != nil && provider.Timeout.Duration > 0 {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(reqCtx, provider.Timeout.Duration)
+		defer cancel()
+	}
+
+	detachedReq := req.Clone(reqCtx)
+	if len(data) == 0 {
+		detachedReq.Body = http.NoBody
+		detachedReq.ContentLength = 0
+		detachedReq.GetBody = nil
+	} else {
+		detachedReq.Body = io.NopCloser(bytes.NewReader(data))
+		detachedReq.ContentLength = int64(len(data))
+		detachedReq.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(data)), nil
+		}
+	}
+	return w.doHTTPRequest(detachedReq)
+}
+
+func (w *Webhook) doHTTPRequest(req *http.Request) ([]byte, error) {
 	resp, err := w.HTTP.Do(req)
 	metrics.ObserveAPICall(ProviderWebhook, CallWebhookHTTPReq, err)
 	if err != nil {
@@ -599,9 +744,15 @@ func (w *Webhook) GetHTTPClient(ctx context.Context, provider *Spec) (*http.Clie
 			return nil, err
 		}
 		if hasCA {
-			caCertPool, err := w.GetCACertPool(ctx, provider)
+			ca, err := w.fetchCACert(ctx, provider)
 			if err != nil {
 				return nil, err
+			}
+			w.caHash = sha256.Sum256(ca)
+			w.hasCAHash = true
+			caCertPool := x509.NewCertPool()
+			if !caCertPool.AppendCertsFromPEM(ca) {
+				return nil, errors.New("failed to append cabundle")
 			}
 			transport.TLSClientConfig = &tls.Config{
 				RootCAs:       caCertPool,
@@ -615,12 +766,15 @@ func (w *Webhook) GetHTTPClient(ctx context.Context, provider *Spec) (*http.Clie
 		if err != nil {
 			return nil, err
 		}
+		w.caHash = sha256.Sum256(ca)
+		w.hasCAHash = true
 		transport, err := caTransportCache.getOrCreate(ca)
 		if err != nil {
 			return nil, err
 		}
 		c.Transport = transport
 	default:
+		w.hasCAHash = false
 		transport, err := getSharedDefaultTransport()
 		if err != nil {
 			return nil, err
@@ -695,7 +849,7 @@ func ExecuteTemplate(tmpl string, data map[string]map[string]string) (bytes.Buff
 		result.Write(out)
 		return result, nil
 	}
-	urlt, err := tpl.New("webhooktemplate").Funcs(template.FuncsFor(tmpl)).Parse(tmpl)
+	urlt, err := webhookTemplateCache.getOrParse(tmpl)
 	if err != nil {
 		return result, err
 	}

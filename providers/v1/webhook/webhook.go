@@ -46,6 +46,7 @@ const (
 
 // https://github.com/external-secrets/external-secrets/issues/644
 var _ esv1.SecretsClient = &WebHook{}
+var _ esv1.ConcurrentSecretsClient = &WebHook{}
 var _ esv1.Provider = &Provider{}
 
 // Provider satisfies the provider interface.
@@ -85,6 +86,7 @@ func (p *Provider) NewClient(ctx context.Context, store esv1.GenericStore, kube 
 		storeKind: store.GetObjectKind().GroupVersionKind().Kind,
 	}
 	whClient.wh.EnforceLabels = true
+	whClient.wh.EnableCoalescing = true
 	if whClient.storeKind == esv1.ClusterSecretStoreKind {
 		whClient.wh.ClusterScoped = true
 	}
@@ -302,6 +304,19 @@ func (w *WebHook) PushSecret(ctx context.Context, secret *corev1.Secret, data es
 // support listing or finding secrets by name or tags.
 func (w *WebHook) GetAllSecrets(_ context.Context, _ esv1.ExternalSecretFind) (map[string][]byte, error) {
 	return nil, errors.New(errGetAllSecretsNotSupported)
+}
+
+// SupportsConcurrentReads reports that WebHook.GetSecret is safe for concurrent calls,
+// except when NTLM auth is configured (NTLM authenticates per TCP connection).
+func (w *WebHook) SupportsConcurrentReads() bool {
+	provider, err := w.getProviderSpec()
+	if err != nil {
+		return false
+	}
+	if provider.Auth != nil && provider.Auth.NTLM != nil {
+		return false
+	}
+	return true
 }
 
 // GetSecret gets a secret from the remote store.
