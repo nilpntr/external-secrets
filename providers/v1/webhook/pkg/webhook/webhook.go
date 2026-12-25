@@ -253,9 +253,11 @@ type Webhook struct {
 	ClusterScoped    bool
 	EnableCoalescing bool
 
-	caHash    [32]byte
-	hasCAHash bool
-	coalescer *webhookCoalescer
+	caHash        [32]byte
+	hasCAHash     bool
+	coalescer     *webhookCoalescer
+	secretCacheMu sync.Mutex
+	secretCache   map[client.ObjectKey]*corev1.Secret
 }
 
 func (w *Webhook) getStoreSecret(ctx context.Context, ref esmeta.SecretKeySelector) (*corev1.Secret, error) {
@@ -269,6 +271,14 @@ func (w *Webhook) getStoreSecret(ctx context.Context, ref esmeta.SecretKeySelect
 		}
 		ke.Namespace = *ref.Namespace
 	}
+
+	w.secretCacheMu.Lock()
+	defer w.secretCacheMu.Unlock()
+
+	if secret, ok := w.secretCache[ke]; ok {
+		return secret, nil
+	}
+
 	secret := &corev1.Secret{}
 	if err := w.Kube.Get(ctx, ke, secret); err != nil {
 		return nil, fmt.Errorf("failed to get clustersecretstore webhook secret %s: %w", ref.Name, err)
@@ -282,7 +292,78 @@ func (w *Webhook) getStoreSecret(ctx context.Context, ref esmeta.SecretKeySelect
 			return nil, errors.New("secret type is not 'webhook'")
 		}
 	}
+	if w.secretCache == nil {
+		w.secretCache = make(map[client.ObjectKey]*corev1.Secret, 1)
+	}
+	w.secretCache[ke] = secret
 	return secret, nil
+}
+
+// isSimpleJSONPath reports whether path is a simple dotted identifier path
+// such as "$.value" or "$.data.password" (starts with "$." and contains only
+// ASCII letters, digits, '_', and '.' with no empty segments).
+func isSimpleJSONPath(path string) bool {
+	if len(path) < 3 || path[0] != '$' || path[1] != '.' {
+		return false
+	}
+	segStart := true
+	for i := 2; i < len(path); i++ {
+		c := path[i]
+		if c == '.' {
+			if segStart {
+				return false
+			}
+			segStart = true
+			continue
+		}
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if segStart {
+			if !isLetter {
+				return false
+			}
+			segStart = false
+			continue
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return !segStart
+}
+
+// GetJSONPath evaluates a JSONPath expression against unmarshaled JSON data.
+// For simple dotted identifier paths (e.g. "$.value", "$.data.password"), it walks
+// map[string]any directly without invoking PaesslerAG/jsonpath, falling back to
+// jsonpath.Get for any other expression or non-map intermediate value.
+func GetJSONPath(path string, data any) (any, error) {
+	if !isSimpleJSONPath(path) {
+		return jsonpath.Get(path, data)
+	}
+
+	cur := data
+	rest := path[2:]
+	for {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return jsonpath.Get(path, data)
+		}
+		dot := strings.IndexByte(rest, '.')
+		if dot < 0 {
+			val, exists := m[rest]
+			if !exists {
+				return nil, fmt.Errorf("unknown key %s", rest)
+			}
+			return val, nil
+		}
+		seg := rest[:dot]
+		val, exists := m[seg]
+		if !exists {
+			return nil, fmt.Errorf("unknown key %s", seg)
+		}
+		cur = val
+		rest = rest[dot+1:]
+	}
 }
 
 // GetSecretMap retrieves a secret from a webhook endpoint and processes
@@ -314,7 +395,7 @@ func parseSecretMap(provider *Spec, result []byte) (map[string][]byte, error) {
 	// Get subdata via jsonpath, if given
 	var err error
 	if provider.Result.JSONPath != "" {
-		jsondata, err = jsonpath.Get(provider.Result.JSONPath, jsondata)
+		jsondata, err = GetJSONPath(provider.Result.JSONPath, jsondata)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get response path %s: %w", provider.Result.JSONPath, err)
 		}

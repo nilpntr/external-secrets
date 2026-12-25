@@ -28,7 +28,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/PaesslerAG/jsonpath"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -75,20 +74,18 @@ func (p *Provider) Capabilities(_ esv1.GenericStore) esv1.SecretStoreFineCapabil
 
 // NewClient creates a new WebHook client for accessing secrets.
 func (p *Provider) NewClient(ctx context.Context, store esv1.GenericStore, kube client.Client, namespace string) (esv1.SecretsClient, error) {
-	wh := webhook.Webhook{
-		Kube:      kube,
-		Namespace: namespace,
-		StoreKind: store.GetObjectKind().GroupVersionKind().Kind,
-	}
+	storeKind := store.GetObjectKind().GroupVersionKind().Kind
 	whClient := &WebHook{
-		store:     store,
-		wh:        wh,
-		storeKind: store.GetObjectKind().GroupVersionKind().Kind,
-	}
-	whClient.wh.EnforceLabels = true
-	whClient.wh.EnableCoalescing = true
-	if whClient.storeKind == esv1.ClusterSecretStoreKind {
-		whClient.wh.ClusterScoped = true
+		store: store,
+		wh: webhook.Webhook{
+			Kube:             kube,
+			Namespace:        namespace,
+			StoreKind:        storeKind,
+			EnforceLabels:    true,
+			EnableCoalescing: true,
+			ClusterScoped:    storeKind == esv1.ClusterSecretStoreKind,
+		},
+		storeKind: storeKind,
 	}
 	provider, err := getProvider(store)
 	if err != nil {
@@ -346,7 +343,7 @@ func (w *WebHook) GetSecret(ctx context.Context, ref esv1.ExternalSecretDataRemo
 		if err := json.Unmarshal(result, &jsondata); err != nil {
 			return nil, fmt.Errorf("failed to parse response json: %w", err)
 		}
-		jsondata, err = jsonpath.Get(resultJSONPath, jsondata)
+		jsondata, err = webhook.GetJSONPath(resultJSONPath, jsondata)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get response path %s: %w", resultJSONPath, err)
 		}

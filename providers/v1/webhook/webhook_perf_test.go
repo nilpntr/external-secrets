@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -277,7 +278,8 @@ func TestGetSecretAndGetSecretMapSingleSecretReadAndEmptyJSONPath(t *testing.T) 
 			t.Fatalf("Secret GETs after first call = %d, want 1", gets)
 		}
 
-		// Second call with different property must still render the original template.
+		// Second call with different property must still render the original template
+		// while reusing the per-reconcile memoized auth Secret.
 		got2, err := c.GetSecretMap(context.Background(), esv1.ExternalSecretDataRemoteRef{Key: "k", Property: "second"})
 		if err != nil {
 			t.Fatalf("second GetSecretMap() error = %v", err)
@@ -285,8 +287,54 @@ func TestGetSecretAndGetSecretMapSingleSecretReadAndEmptyJSONPath(t *testing.T) 
 		if string(got2["b"]) != "2" {
 			t.Fatalf("second GetSecretMap() = %v, want b=2", got2)
 		}
+		if gets := kube.secretGets.Load(); gets != 1 {
+			t.Fatalf("Secret GETs after second call on same client = %d, want 1", gets)
+		}
+
+		// A fresh per-reconcile client must fetch the auth Secret again.
+		cFresh, err := prov.NewClient(context.Background(), makeStore("/json", "$.{{ .remoteRef.property }}"), kube, "default")
+		if err != nil {
+			t.Fatalf("fresh NewClient() error = %v", err)
+		}
+		if _, err := cFresh.GetSecretMap(context.Background(), esv1.ExternalSecretDataRemoteRef{Key: "k", Property: "first"}); err != nil {
+			t.Fatalf("fresh GetSecretMap() error = %v", err)
+		}
 		if gets := kube.secretGets.Load(); gets != 2 {
-			t.Fatalf("Secret GETs after second call = %d, want 2", gets)
+			t.Fatalf("Secret GETs after fresh client = %d, want 2", gets)
+		}
+	})
+
+	t.Run("Concurrent GetSecret calls on one client fetch auth secret once", func(t *testing.T) {
+		kube.secretGets.Store(0)
+		c, err := prov.NewClient(context.Background(), makeStore("/json", "$.{{ .remoteRef.property }}.a"), kube, "default")
+		if err != nil {
+			t.Fatalf("NewClient() error = %v", err)
+		}
+		var wg sync.WaitGroup
+		errs := make(chan error, 8)
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				got, err := c.GetSecret(context.Background(), esv1.ExternalSecretDataRemoteRef{Key: "k", Property: "first"})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if string(got) != "1" {
+					errs <- err
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent GetSecret() error = %v", err)
+			}
+		}
+		if gets := kube.secretGets.Load(); gets != 1 {
+			t.Fatalf("Secret GETs across 8 concurrent GetSecret calls = %d, want 1", gets)
 		}
 	})
 

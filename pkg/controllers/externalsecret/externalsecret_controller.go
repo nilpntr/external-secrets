@@ -202,6 +202,14 @@ type Reconciler struct {
 	// periodic refreshes can skip updateSecret.
 	noOpSnapshots sync.Map
 
+	// verifiedSecretHashes caches verified (UID, ResourceVersion, AnnotationDataHash) per
+	// ExternalSecret so isSecretValid can skip rehashing unchanged Secret data.
+	verifiedSecretHashes sync.Map
+
+	// selfCreatedSecrets records (UID, ResourceVersion) of Secrets just created by createSecret,
+	// keyed by target Secret NamespacedName, so the cold-sync watch CreateEvent echo is skipped once.
+	selfCreatedSecrets sync.Map
+
 	// ownerIndexEnabled is true if MetadataReader can list Secrets by indexSecretOwnerField.
 	ownerIndexEnabled bool
 
@@ -251,6 +259,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 			r.supersededVersions.Delete(req.NamespacedName)
 			r.unpersistedRefreshes.Delete(req.NamespacedName)
 			r.noOpSnapshots.Delete(req.NamespacedName)
+			r.verifiedSecretHashes.Delete(req.NamespacedName)
+			r.selfCreatedSecrets.Delete(req.NamespacedName)
 
 			deleted = true
 			esmetrics.DeleteSyncSeries(req.Namespace, req.Name)
@@ -279,6 +289,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		r.supersededVersions.Delete(req.NamespacedName)
 		r.unpersistedRefreshes.Delete(req.NamespacedName)
 		r.noOpSnapshots.Delete(req.NamespacedName)
+		r.verifiedSecretHashes.Delete(req.NamespacedName)
+		secretName := externalSecret.Spec.Target.Name
+		if secretName == "" {
+			secretName = externalSecret.Name
+		}
+		r.selfCreatedSecrets.Delete(types.NamespacedName{Namespace: externalSecret.Namespace, Name: secretName})
 
 		// Always attempt cleanup to handle edge case where finalizer might be removed externally
 		if err := r.cleanupManagedSecrets(ctx, log, externalSecret); err != nil {
@@ -359,6 +375,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		// generic targets persist every refresh, drop what a previous Secret target left behind.
 		r.unpersistedRefreshes.Delete(req.NamespacedName)
 		r.noOpSnapshots.Delete(req.NamespacedName)
+		r.verifiedSecretHashes.Delete(req.NamespacedName)
 
 		// update the status of the ExternalSecret when this function returns, if needed
 		currentStatus := *externalSecret.Status.DeepCopy()
@@ -477,7 +494,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	//     - it exists
 	//     - it has the correct "managed" label
 	//     - it has the correct "data-hash" annotation
-	secretValid := isSecretValid(existingSecret, externalSecret)
+	secretValid := r.isSecretValid(existingSecret, externalSecret)
 	if !r.shouldRefresh(externalSecret) && secretValid {
 		log.V(1).Info("skipping refresh")
 		outcome = tracing.OutcomeSkipped
@@ -572,6 +589,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 					r.markAsFailed(msgErrorDeleteSecret, ctrlutil.Safe(err), externalSecret, syncCallsError.With(resourceLabels), esv1.ConditionReasonSecretSyncedError)
 					return ctrl.Result{}, err
 				}
+				r.verifiedSecretHashes.Delete(req.NamespacedName)
+				r.selfCreatedSecrets.Delete(types.NamespacedName{Namespace: externalSecret.Namespace, Name: secretName})
 				log.V(1).Info(logSecretDeleted, "secret", secretName, "namespace", externalSecret.Namespace, "reason", "DeletionPolicy=Delete and provider returned no data")
 				r.recorder.Event(externalSecret, v1.EventTypeNormal, esv1.ReasonDeleted, eventDeleted)
 			}
@@ -1468,6 +1487,14 @@ func (r *Reconciler) createSecret(ctx context.Context, mutationFunc func(ctx con
 	if err := r.Create(ctx, newSecret, client.FieldOwner(fqdn)); err != nil {
 		return ctrlutil.Safe(err)
 	}
+	if newSecret.UID != "" && newSecret.ResourceVersion != "" &&
+		newSecret.Labels[esv1.LabelManaged] == esv1.LabelManagedValue &&
+		newSecret.Annotations[esv1.AnnotationDataHash] == esutils.ObjectHash(newSecret.Data) {
+		r.selfCreatedSecrets.Store(
+			types.NamespacedName{Namespace: newSecret.Namespace, Name: newSecret.Name},
+			selfCreatedSecret{uid: newSecret.UID, rv: newSecret.ResourceVersion},
+		)
+	}
 
 	// set the binding reference to the secret
 	// https://github.com/external-secrets/external-secrets/pull/2263
@@ -1952,6 +1979,70 @@ func shouldRefreshPeriodic(es *esv1.ExternalSecret) bool {
 	return isPeriodicRefreshAllowedByWindows(es, now)
 }
 
+type validSecretHash struct {
+	uid      types.UID
+	rv       string
+	dataHash string
+}
+
+type selfCreatedSecret struct {
+	uid types.UID
+	rv  string
+}
+
+func (r *Reconciler) isSecretValid(existingSecret *v1.Secret, es *esv1.ExternalSecret) bool {
+	// Secret is always valid with `CreationPolicy=Orphan`
+	if es.Spec.Target.CreationPolicy == esv1.CreatePolicyOrphan {
+		return true
+	}
+
+	esKey := types.NamespacedName{Namespace: es.Namespace, Name: es.Name}
+	if existingSecret.UID == "" {
+		r.verifiedSecretHashes.Delete(esKey)
+		return false
+	}
+
+	// if the managed label is missing or incorrect, then it's invalid
+	if existingSecret.Labels[esv1.LabelManaged] != esv1.LabelManagedValue {
+		r.verifiedSecretHashes.Delete(esKey)
+		return false
+	}
+
+	annotatedHash := existingSecret.Annotations[esv1.AnnotationDataHash]
+	if annotatedHash == "" {
+		r.verifiedSecretHashes.Delete(esKey)
+		return false
+	}
+
+	if existingSecret.ResourceVersion != "" {
+		if val, ok := r.verifiedSecretHashes.Load(esKey); ok {
+			cached := val.(validSecretHash)
+			if cached.uid == existingSecret.UID &&
+				cached.rv == existingSecret.ResourceVersion &&
+				cached.dataHash == annotatedHash {
+				return true
+			}
+		}
+	}
+
+	// if the data-hash annotation is missing or incorrect, then it's invalid
+	// this is how we know if the data has changed since we last updated the secret
+	if annotatedHash != esutils.ObjectHash(existingSecret.Data) {
+		r.verifiedSecretHashes.Delete(esKey)
+		return false
+	}
+
+	if existingSecret.ResourceVersion != "" {
+		r.verifiedSecretHashes.Store(esKey, validSecretHash{
+			uid:      existingSecret.UID,
+			rv:       existingSecret.ResourceVersion,
+			dataHash: annotatedHash,
+		})
+	}
+
+	return true
+}
+
 // isSecretValid checks if the secret exists, and it's data is consistent with the calculated hash.
 func isSecretValid(existingSecret *v1.Secret, es *esv1.ExternalSecret) bool {
 	// Secret is always valid with `CreationPolicy=Orphan`
@@ -2101,7 +2192,7 @@ func (r *Reconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, opt
 		WatchesMetadata(
 			&v1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.findObjectsForSecret),
-			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}, secretHasESLabel, ignoreInitialList),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}, secretHasESLabel, ignoreInitialList, r.ignoreSelfCreatedSecret()),
 		)
 
 	// Watch generic targets dynamically via the informer manager
@@ -2111,6 +2202,63 @@ func (r *Reconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, opt
 	}
 
 	return builder.Complete(r)
+}
+
+// ignoreSelfCreatedSecret suppresses the single watch CreateEvent echo for a Secret
+// just created by createSecret (exact match on namespace/name, UID, and ResourceVersion).
+// External updates, deletes, and recreates with a different UID or RV are never suppressed.
+func (r *Reconciler) ignoreSelfCreatedSecret() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			if e.Object == nil {
+				return true
+			}
+			key := types.NamespacedName{
+				Namespace: e.Object.GetNamespace(),
+				Name:      e.Object.GetName(),
+			}
+			val, ok := r.selfCreatedSecrets.Load(key)
+			if !ok {
+				return true
+			}
+			entry := val.(selfCreatedSecret)
+			if entry.uid == e.Object.GetUID() && entry.rv == e.Object.GetResourceVersion() {
+				return !r.selfCreatedSecrets.CompareAndDelete(key, entry)
+			}
+			r.selfCreatedSecrets.CompareAndDelete(key, entry)
+			return true
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew != nil {
+				key := types.NamespacedName{
+					Namespace: e.ObjectNew.GetNamespace(),
+					Name:      e.ObjectNew.GetName(),
+				}
+				if val, ok := r.selfCreatedSecrets.Load(key); ok {
+					entry := val.(selfCreatedSecret)
+					if entry.uid == e.ObjectNew.GetUID() {
+						r.selfCreatedSecrets.CompareAndDelete(key, entry)
+					}
+				}
+			}
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if e.Object != nil {
+				key := types.NamespacedName{
+					Namespace: e.Object.GetNamespace(),
+					Name:      e.Object.GetName(),
+				}
+				if val, ok := r.selfCreatedSecrets.Load(key); ok {
+					entry := val.(selfCreatedSecret)
+					if entry.uid == e.Object.GetUID() {
+						r.selfCreatedSecrets.CompareAndDelete(key, entry)
+					}
+				}
+			}
+			return true
+		},
+	}
 }
 
 // shouldEnqueueExternalSecretUpdate returns true for spec/metadata updates that can affect reconciliation behavior,

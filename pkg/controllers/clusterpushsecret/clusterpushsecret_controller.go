@@ -22,11 +22,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"time"
 
 	"github.com/go-logr/logr"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -38,7 +40,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/external-secrets/external-secrets/apis/externalsecrets/v1alpha1"
@@ -88,8 +92,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 
-	p := client.MergeFrom(cps.DeepCopy())
-	defer r.deferPatch(ctx, log, &cps, p)
+	oldCPS := cps.DeepCopy()
+	p := client.MergeFrom(oldCPS)
+	defer r.deferPatch(ctx, log, &cps, oldCPS.Status, p)
 
 	refreshInt := r.RequeueInterval
 	if cps.Spec.RefreshInterval != nil {
@@ -124,7 +129,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	sort.Strings(provisionedNamespaces)
 	cps.Status.ProvisionedNamespaces = provisionedNamespaces
 
+	for _, err := range failedNamespaces {
+		if isRetryableNamespaceError(err) {
+			log.V(1).Info("retryable namespace error detected, requeuing", "error", err)
+			return ctrl.Result{}, fmt.Errorf("retryable error detected, will retry: %w", err)
+		}
+	}
+
 	return ctrl.Result{RequeueAfter: refreshInt}, nil
+}
+
+func isRetryableNamespaceError(err error) bool {
+	return apierrors.IsConflict(err) ||
+		apierrors.IsServerTimeout(err) ||
+		apierrors.IsTimeout(err) ||
+		apierrors.IsTooManyRequests(err) ||
+		apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsInternalError(err)
 }
 
 func (r *Reconciler) updateProvisionedNamespaces(
@@ -260,7 +281,10 @@ func (r *Reconciler) deletePushSecret(ctx context.Context, esName, cesName, name
 	return nil
 }
 
-func (r *Reconciler) deferPatch(ctx context.Context, log logr.Logger, cps *v1alpha1.ClusterPushSecret, p client.Patch) {
+func (r *Reconciler) deferPatch(ctx context.Context, log logr.Logger, cps *v1alpha1.ClusterPushSecret, oldStatus v1alpha1.ClusterPushSecretStatus, p client.Patch) {
+	if equality.Semantic.DeepEqual(oldStatus, cps.Status) {
+		return
+	}
 	if err := r.Status().Patch(ctx, cps, p); err != nil {
 		log.Error(err, errPatchStatus)
 	}
@@ -320,14 +344,65 @@ func toNamespaceFailures(failedNamespaces map[string]error) []v1alpha1.ClusterPu
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(opts).
-		For(&v1alpha1.ClusterPushSecret{}).
-		Owns(&v1alpha1.PushSecret{}).
+		For(&v1alpha1.ClusterPushSecret{}, builder.WithPredicates(clusterPushSecretPredicate())).
+		Owns(&v1alpha1.PushSecret{}, builder.WithPredicates(ownedPushSecretPredicate())).
 		Watches(
 			&v1.Namespace{},
 			handler.EnqueueRequestsFromMapFunc(r.findObjectsForNamespace),
 			builder.WithPredicates(esutils.NamespacePredicate()),
 		).
 		Complete(r)
+}
+
+func clusterPushSecretPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool {
+			return true
+		},
+		DeleteFunc: func(event.DeleteEvent) bool {
+			return true
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return shouldReconcileCPSUpdate(e.ObjectOld, e.ObjectNew)
+		},
+	}
+}
+
+func shouldReconcileCPSUpdate(oldObj, newObj client.Object) bool {
+	if oldObj == nil || newObj == nil {
+		return true
+	}
+	if oldObj.GetGeneration() != newObj.GetGeneration() {
+		return true
+	}
+	if !maps.Equal(oldObj.GetLabels(), newObj.GetLabels()) {
+		return true
+	}
+	if !maps.Equal(oldObj.GetAnnotations(), newObj.GetAnnotations()) {
+		return true
+	}
+	return (oldObj.GetDeletionTimestamp() != nil) != (newObj.GetDeletionTimestamp() != nil)
+}
+
+func ownedPushSecretPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return !e.IsInInitialList
+		},
+		DeleteFunc: func(event.DeleteEvent) bool {
+			return true
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return shouldReconcileOwnedPSUpdate(e.ObjectOld, e.ObjectNew)
+		},
+	}
+}
+
+func shouldReconcileOwnedPSUpdate(oldObj, newObj client.Object) bool {
+	if shouldReconcileCPSUpdate(oldObj, newObj) {
+		return true
+	}
+	return !equality.Semantic.DeepEqual(oldObj.GetOwnerReferences(), newObj.GetOwnerReferences())
 }
 
 func (r *Reconciler) findObjectsForNamespace(ctx context.Context, namespace client.Object) []reconcile.Request {

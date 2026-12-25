@@ -30,6 +30,7 @@ import (
 
 	"github.com/go-logr/logr"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -227,8 +228,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		refreshInt = ps.Spec.RefreshInterval.Duration
 	}
 
-	p := client.MergeFrom(ps.DeepCopy())
+	oldPS := ps.DeepCopy()
+	p := client.MergeFrom(oldPS)
 	defer func() {
+		if equality.Semantic.DeepEqual(oldPS.Status, ps.Status) {
+			return
+		}
 		patchCtx, patchSpan := tracing.Start(ctx, "pushsecret.update_status")
 		err := r.Client.Status().Patch(patchCtx, &ps, p)
 		tracing.End(patchSpan, client.IgnoreNotFound(err))

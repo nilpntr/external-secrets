@@ -17,6 +17,7 @@ limitations under the License.
 package metrics
 
 import (
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -25,8 +26,9 @@ import (
 )
 
 type conditionSeriesEntry struct {
-	lvs   []string
-	value float64
+	lvs    []string
+	labels prometheus.Labels
+	value  float64
 }
 
 // conditionIndex records, per resource, the label values and last-set values of
@@ -60,12 +62,22 @@ func indexOf(g *prometheus.GaugeVec) *conditionIndex {
 	return idx.(*conditionIndex)
 }
 
-// labelValues returns the values of labels in the gauge's label order.
+// labelValues returns the values of labels in the gauge's label order if labels
+// matches ConditionMetricLabelNames; otherwise it returns nil so callers fall back
+// to map-based prometheus.Labels (used by gauges with different label schemas or
+// tests that do not initialize ConditionMetricLabelNames).
 func labelValues(labels prometheus.Labels) []string {
 	names := ConditionMetricLabelNames
+	if len(names) == 0 || len(names) != len(labels) {
+		return nil
+	}
 	lvs := make([]string, len(names))
 	for i, n := range names {
-		lvs[i] = labels[n]
+		v, ok := labels[n]
+		if !ok {
+			return nil
+		}
+		lvs[i] = v
 	}
 	return lvs
 }
@@ -77,8 +89,42 @@ func labelValues(labels prometheus.Labels) []string {
 func SetConditionSeries(g *prometheus.GaugeVec, labels prometheus.Labels, value float64) {
 	rk := resourceKey{namespace: labels["namespace"], name: labels["name"]}
 	ck := conditionKey{condition: labels["condition"], status: labels["status"]}
-	lvs := labelValues(labels)
-	setConditionSeriesLocked(g, rk, ck, lvs, value, false)
+	if lvs := labelValues(labels); lvs != nil {
+		setConditionSeriesLocked(g, rk, ck, lvs, value, false)
+		return
+	}
+	setConditionSeriesLabelsLocked(g, rk, ck, labels, value)
+}
+
+func setConditionSeriesLabelsLocked(g *prometheus.GaugeVec, rk resourceKey, ck conditionKey, labels prometheus.Labels, value float64) {
+	idx := indexOf(g)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	byCond := idx.entries[rk]
+	if byCond != nil {
+		entries := byCond[ck]
+		for i := range entries {
+			if entries[i].labels != nil && maps.Equal(entries[i].labels, labels) {
+				if entries[i].value == value && !math.IsNaN(value) {
+					return
+				}
+				g.With(labels).Set(value)
+				entries[i].value = value
+				return
+			}
+		}
+	}
+
+	g.With(labels).Set(value)
+	if byCond == nil {
+		byCond = map[conditionKey][]conditionSeriesEntry{}
+		idx.entries[rk] = byCond
+	}
+	byCond[ck] = append(byCond[ck], conditionSeriesEntry{
+		labels: maps.Clone(labels),
+		value:  value,
+	})
 }
 
 // SetConditionSeriesValues sets a series using pre-ordered label values (matching
@@ -199,7 +245,11 @@ func DeleteConditionSeriesKey(g *prometheus.GaugeVec, namespace, name, condition
 		return
 	}
 	for _, entry := range entries {
-		g.DeleteLabelValues(entry.lvs...)
+		if entry.labels != nil {
+			g.Delete(entry.labels)
+		} else {
+			g.DeleteLabelValues(entry.lvs...)
+		}
 	}
 	delete(byCond, ck)
 	if len(byCond) == 0 {
@@ -217,7 +267,11 @@ func RemoveResourceMetrics(condition, reconcileDuration *prometheus.GaugeVec, na
 	idx.mu.Lock()
 	for _, series := range idx.entries[rk] {
 		for _, entry := range series {
-			condition.DeleteLabelValues(entry.lvs...)
+			if entry.labels != nil {
+				condition.Delete(entry.labels)
+			} else {
+				condition.DeleteLabelValues(entry.lvs...)
+			}
 		}
 	}
 	delete(idx.entries, rk)

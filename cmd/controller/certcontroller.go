@@ -24,12 +24,14 @@ import (
 	"github.com/spf13/cobra"
 	admissionregistration "k8s.io/api/admissionregistration/v1"
 	v1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	ctrlcommon "github.com/external-secrets/external-secrets/pkg/controllers/common"
@@ -46,50 +48,19 @@ var certcontrollerCmd = &cobra.Command{
 	Run: func(_ *cobra.Command, _ []string) {
 		setupLogger()
 
-		// completely disable caching of Secrets and ConfigMaps to save memory
-		// see: https://github.com/external-secrets/external-secrets/issues/721
-		clientCacheDisableFor := make([]client.Object, 0, 2)
-		clientCacheDisableFor = append(clientCacheDisableFor, &v1.Secret{}, &v1.ConfigMap{})
-
-		// in large clusters, the CRDs and ValidatingWebhookConfigurations can take up a lot of memory
-		// see: https://github.com/external-secrets/external-secrets/pull/3588
-		cacheByObject := make(map[client.Object]cache.ByObject)
-		if enablePartialCache {
-			// only cache ValidatingWebhookConfiguration with "external-secrets.io/component=webhook" label
-			cacheByObject[&admissionregistration.ValidatingWebhookConfiguration{}] = cache.ByObject{
-				Label: labels.SelectorFromSet(labels.Set{
-					constants.WellKnownLabelKey: constants.WellKnownLabelValueWebhook,
-				}),
-			}
-
-			// only cache CustomResourceDefinition with "external-secrets.io/component=controller" label
-			cacheByObject[&apiextensions.CustomResourceDefinition{}] = cache.ByObject{
-				Label: labels.SelectorFromSet(labels.Set{
-					constants.WellKnownLabelKey: constants.WellKnownLabelValueController,
-				}),
-			}
-		}
-
 		metricsServerOpts := setupMetricServerOptions()
 
-		mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-			Scheme:  scheme,
-			Metrics: metricsServerOpts,
-			WebhookServer: webhook.NewServer(webhook.Options{
-				Port: 9443,
-			}),
-			HealthProbeBindAddress: healthzAddr,
-			LeaderElection:         enableLeaderElection,
-			LeaderElectionID:       "crd-certs-controller",
-			Cache: cache.Options{
-				ByObject: cacheByObject,
-			},
-			Client: client.Options{
-				Cache: &client.CacheOptions{
-					DisableFor: clientCacheDisableFor,
-				},
-			},
-		})
+		mgr, err := ctrl.NewManager(
+			ctrl.GetConfigOrDie(),
+			buildCertControllerManagerOptions(
+				metricsServerOpts,
+				healthzAddr,
+				enableLeaderElection,
+				enablePartialCache,
+				serviceNamespace,
+				serviceName,
+			),
+		)
 		if err != nil {
 			setupLog.Error(err, "unable to start manager")
 			os.Exit(1)
@@ -145,6 +116,74 @@ var certcontrollerCmd = &cobra.Command{
 			os.Exit(1)
 		}
 	},
+}
+
+func buildCertControllerCacheByObject(partialCache bool, svcNamespace, svcName string) map[client.Object]cache.ByObject {
+	// in large clusters, the CRDs, ValidatingWebhookConfigurations, and EndpointSlices can take up a lot of memory
+	// see: https://github.com/external-secrets/external-secrets/pull/3588
+	cacheByObject := make(map[client.Object]cache.ByObject)
+	if partialCache {
+		// only cache ValidatingWebhookConfiguration with "external-secrets.io/component=webhook" label
+		cacheByObject[&admissionregistration.ValidatingWebhookConfiguration{}] = cache.ByObject{
+			Label: labels.SelectorFromSet(labels.Set{
+				constants.WellKnownLabelKey: constants.WellKnownLabelValueWebhook,
+			}),
+		}
+
+		// only cache CustomResourceDefinition with "external-secrets.io/component=controller" label
+		cacheByObject[&apiextensions.CustomResourceDefinition{}] = cache.ByObject{
+			Label: labels.SelectorFromSet(labels.Set{
+				constants.WellKnownLabelKey: constants.WellKnownLabelValueController,
+			}),
+		}
+	}
+
+	if svcNamespace != "" && svcName != "" {
+		// scope EndpointSlice caching to the webhook service so certcontroller does not cache every EndpointSlice in the cluster
+		cacheByObject[&discoveryv1.EndpointSlice{}] = cache.ByObject{
+			Namespaces: map[string]cache.Config{
+				svcNamespace: {},
+			},
+			Label: labels.SelectorFromSet(labels.Set{
+				discoveryv1.LabelServiceName: svcName,
+			}),
+		}
+	}
+
+	return cacheByObject
+}
+
+func buildCertControllerManagerOptions(
+	metricsServerOpts server.Options,
+	healthzBindAddr string,
+	leaderElection bool,
+	partialCache bool,
+	svcNamespace string,
+	svcName string,
+) ctrl.Options {
+	// completely disable caching of Secrets and ConfigMaps to save memory
+	// see: https://github.com/external-secrets/external-secrets/issues/721
+	clientCacheDisableFor := []client.Object{&v1.Secret{}, &v1.ConfigMap{}}
+
+	return ctrl.Options{
+		Scheme:  scheme,
+		Metrics: metricsServerOpts,
+		WebhookServer: webhook.NewServer(webhook.Options{
+			Port: 9443,
+		}),
+		HealthProbeBindAddress:        healthzBindAddr,
+		LeaderElection:                leaderElection,
+		LeaderElectionID:              "crd-certs-controller",
+		LeaderElectionReleaseOnCancel: true,
+		Cache: cache.Options{
+			ByObject: buildCertControllerCacheByObject(partialCache, svcNamespace, svcName),
+		},
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				DisableFor: clientCacheDisableFor,
+			},
+		},
+	}
 }
 
 func init() {

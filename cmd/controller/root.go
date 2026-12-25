@@ -180,11 +180,12 @@ var rootCmd = &cobra.Command{
 					DisableFor: clientCacheDisableFor,
 				},
 			},
-			LeaderElection:   enableLeaderElection,
-			LeaderElectionID: leaderElectionID,
-			LeaseDuration:    &leaderElectionLeaseDuration,
-			RenewDeadline:    &leaderElectionRenewDeadline,
-			RetryPeriod:      &leaderElectionRetryPeriod,
+			LeaderElection:                enableLeaderElection,
+			LeaderElectionID:              leaderElectionID,
+			LeaderElectionReleaseOnCancel: true,
+			LeaseDuration:                 &leaderElectionLeaseDuration,
+			RenewDeadline:                 &leaderElectionRenewDeadline,
+			RetryPeriod:                   &leaderElectionRetryPeriod,
 		}
 		mgrOpts.Cache.DefaultTransform = ctrlcommon.DefaultCacheTransform
 		if namespace != "" {
