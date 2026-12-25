@@ -68,7 +68,7 @@ func (c *client) GetSecret(ctx context.Context, ref esv1.ExternalSecretDataRemot
 			data[k] = v
 		}
 	} else {
-		data, err = c.readSecret(ctx, ref.Key, ref.Version)
+		data, err = c.readSecretForRef(ctx, ref)
 		if err != nil {
 			return nil, err
 		}
@@ -119,6 +119,24 @@ func (c *client) SecretExists(ctx context.Context, ref esv1.PushSecretRemoteRef)
 		return false, err
 	}
 	return value != nil, nil
+}
+
+// readSecretForRef reads the secret of a ref, at most once if the ref asks for a property.
+// Callers must not modify the result.
+func (c *client) readSecretForRef(ctx context.Context, ref esv1.ExternalSecretDataRemoteRef) (map[string]any, error) {
+	id := secretVersion{key: ref.Key, version: ref.Version}
+	if data, ok := c.propertyReads[id]; ok {
+		return data, nil
+	}
+	data, err := c.readSecret(ctx, ref.Key, ref.Version)
+	if err != nil || ref.Property == "" {
+		return data, err
+	}
+	if c.propertyReads == nil {
+		c.propertyReads = make(map[secretVersion]map[string]any)
+	}
+	c.propertyReads[id] = data
+	return data, nil
 }
 
 func (c *client) readSecret(ctx context.Context, path, version string) (map[string]any, error) {

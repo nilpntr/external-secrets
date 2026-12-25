@@ -22,10 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	vault "github.com/hashicorp/vault/api"
+	corev1 "k8s.io/api/core/v1"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
@@ -1210,6 +1212,66 @@ func TestSecretExists(t *testing.T) {
 	}
 }
 
+func TestGetSecretReadsEachSecretOncePerClient(t *testing.T) {
+	ctx := context.Background()
+	reads := map[string]int{}
+	failNext := false
+	newClient := func() *client {
+		return &client{
+			store: makeValidSecretStoreWithVersion(esv1.VaultKVStoreV2).Spec.Provider.Vault,
+			logical: &fake.Logical{
+				ReadWithDataWithContextFn: func(_ context.Context, path string, params map[string][]string) (*vault.Secret, error) {
+					if failNext {
+						failNext = false
+						return nil, errors.New("unavailable")
+					}
+					id := path + "?" + strings.Join(params["version"], "")
+					reads[id]++
+					return &vault.Secret{Data: map[string]any{"data": map[string]any{
+						"user": id, "pass": fmt.Sprintf("read-%d", reads[id]), "nested": map[string]any{"a": "b"},
+					}}}, nil
+				},
+			},
+		}
+	}
+	get := func(c *client, key, version, property string) string {
+		t.Helper()
+		got, err := c.GetSecret(ctx, esv1.ExternalSecretDataRemoteRef{Key: key, Version: version, Property: property})
+		if err != nil {
+			t.Fatalf("GetSecret(%q, %q, %q): %v", key, version, property, err)
+		}
+		return string(got)
+	}
+
+	c := newClient()
+	failNext = true
+	if _, err := c.GetSecret(ctx, esv1.ExternalSecretDataRemoteRef{Key: "app", Property: "pass"}); err == nil {
+		t.Fatal("expected the first read to fail")
+	}
+	// a failed read is not remembered, and interleaved keys and versions stay separate.
+	for _, property := range []string{"pass", "nested.a", "pass"} {
+		get(c, "app", "", property)
+		get(c, "app", "1", property)
+		get(c, "other", "", property)
+	}
+	if app, v1, other := get(c, "app", "", "user"), get(c, "app", "1", "user"), get(c, "other", "", "user"); app == v1 || app == other || v1 == other {
+		t.Errorf("refs share a value: %q %q %q", app, v1, other)
+	}
+	if len(reads) != 3 {
+		t.Errorf("expected 3 distinct secrets to be read, got %v", reads)
+	}
+	for id, n := range reads {
+		if n != 1 {
+			t.Errorf("secret %q was read %d times, want 1", id, n)
+		}
+	}
+
+	// the next reconcile has a new client and must see the new value.
+	if got := get(newClient(), "app", "", "pass"); got != "read-2" {
+		t.Errorf("a new client returned %q, want the current value read-2", got)
+	}
+}
+
 // EquateErrors returns true if the supplied errors are of the same type and
 // produce identical strings. This mirrors the error comparison behavior of
 // https://github.com/go-test/deep, which most Crossplane tests targeted before
@@ -1232,4 +1294,59 @@ func EquateErrors() cmp.Option {
 
 		return a.Error() == b.Error()
 	})
+}
+
+func TestGetSecretAfterWriteOnSameClient(t *testing.T) {
+	ctx := context.Background()
+	ref := esv1.ExternalSecretDataRemoteRef{Key: "app", Property: "pass"}
+	var stored map[string]any
+	newClient := func() *client {
+		stored = map[string]any{"pass": "old", "custom_metadata": map[string]any{"managed-by": "external-secrets"}}
+		return &client{
+			store: makeValidSecretStoreWithVersion(esv1.VaultKVStoreV1).Spec.Provider.Vault,
+			logical: &fake.Logical{
+				ReadWithDataWithContextFn: func(context.Context, string, map[string][]string) (*vault.Secret, error) {
+					if stored == nil {
+						return nil, nil
+					}
+					return &vault.Secret{Data: stored}, nil
+				},
+				WriteWithContextFn: func(_ context.Context, _ string, data map[string]any) (*vault.Secret, error) {
+					stored = data
+					return &vault.Secret{}, nil
+				},
+				DeleteWithContextFn: func(context.Context, string) (*vault.Secret, error) {
+					stored = nil
+					return &vault.Secret{}, nil
+				},
+			},
+		}
+	}
+	read := func(c *client) (string, error) {
+		got, err := c.GetSecret(ctx, ref)
+		return string(got), err
+	}
+
+	c := newClient()
+	if got, err := read(c); err != nil || got != "old" {
+		t.Fatalf("GetSecret = %q, %v", got, err)
+	}
+	push := testingfake.PushSecretData{SecretKey: "k", RemoteKey: "app", Property: "pass"}
+	if err := c.PushSecret(ctx, &corev1.Secret{Data: map[string][]byte{"k": []byte("new")}}, push); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := read(c); err != nil || got != "new" {
+		t.Errorf("after PushSecret: GetSecret = %q, %v, want new", got, err)
+	}
+
+	c = newClient()
+	if _, err := read(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeleteSecret(ctx, testingfake.PushSecretData{RemoteKey: "app"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := read(c); !errors.Is(err, esv1.NoSecretError{}) {
+		t.Errorf("after DeleteSecret: GetSecret = %q, %v, want NoSecretError", got, err)
+	}
 }
