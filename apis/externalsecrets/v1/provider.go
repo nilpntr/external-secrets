@@ -102,7 +102,7 @@ type SecretsClient interface {
 }
 
 // +kubebuilder:object:root=false
-// +kubebuilder:object:generate:false
+// +kubebuilder:object:generate=false
 // +k8s:deepcopy-gen:interfaces=nil
 // +k8s:deepcopy-gen:nil
 
