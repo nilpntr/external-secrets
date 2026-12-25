@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"os"
 	"time"
 
@@ -49,6 +50,7 @@ import (
 	"github.com/external-secrets/external-secrets/pkg/controllers/secretstore"
 	"github.com/external-secrets/external-secrets/pkg/controllers/secretstore/cssmetrics"
 	"github.com/external-secrets/external-secrets/pkg/controllers/secretstore/ssmetrics"
+	"github.com/external-secrets/external-secrets/pkg/tracing"
 	"github.com/external-secrets/external-secrets/runtime/feature"
 
 	// To allow using gcp auth.
@@ -106,10 +108,13 @@ var (
 	tlsCurvePreferences                   []string
 	enableHTTP2                           bool
 	allowGenericTargets                   bool
+	tracingConfig                         tracing.Config
 )
 
 const (
 	errCreateController = "unable to create controller"
+
+	tracingShutdownTimeout = 5 * time.Second
 )
 
 func init() {
@@ -320,10 +325,26 @@ var rootCmd = &cobra.Command{
 			}
 			f.Initialize()
 		}
+
+		// tracing is best effort: a bad collector setup must not stop secrets from syncing.
+		shutdownTracing, err := tracing.Init(cmd.Context(), tracingConfig)
+		if err != nil {
+			setupLog.Error(err, "unable to set up tracing, continuing without it")
+		}
+
 		setupLog.Info("starting manager")
 		if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+			// exit without flushing traces: after losing the leader lease, another
+			// instance can already be reconciling, so this one must stop at once.
 			setupLog.Error(err, "problem running manager")
 			os.Exit(1)
+		}
+
+		// the command context may be done by now, so it can not be used to flush.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), tracingShutdownTimeout)
+		defer cancel()
+		if err := shutdownTracing(shutdownCtx); err != nil {
+			setupLog.Error(err, "unable to flush traces")
 		}
 	},
 }
@@ -391,6 +412,18 @@ func init() {
 		"If set, HTTP/2 will be enabled for the metrics server")
 	rootCmd.Flags().
 		BoolVar(&allowGenericTargets, "unsafe-allow-generic-targets", false, "Enable support for creating generic resources (ConfigMaps, Custom Resources). WARNING: Using generic resources, please sure all policies are correctly configured.")
+	rootCmd.Flags().BoolVar(&tracingConfig.Enabled, "enable-otel-tracing", false, "Enable OpenTelemetry tracing of reconciles, exported with OTLP over gRPC.")
+	rootCmd.Flags().StringVar(&tracingConfig.Endpoint, "otel-endpoint", "",
+		"OTLP/gRPC collector endpoint, as host:port or as an http(s):// URL. "+
+			"If empty, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and OTEL_EXPORTER_OTLP_ENDPOINT are used.")
+	rootCmd.Flags().BoolVar(&tracingConfig.Insecure, "otel-insecure", false, "Disable TLS for the connection to the OTLP collector.")
+	rootCmd.Flags().Float64Var(&tracingConfig.SampleRatio, "otel-sample-ratio", 1.0, "Fraction of reconciles to trace, from 0 to 1. Values outside of this range are clamped.")
+	rootCmd.Flags().StringVar(&tracingConfig.ServiceName, "otel-service-name", tracing.DefaultServiceName, "The service.name reported in traces.")
+	rootCmd.Flags().BoolVar(&tracingConfig.Anonymize, "otel-anonymize", false,
+		"Replace the names of namespaces, resources, stores, controller classes and remote keys in traces with salted hashes.")
+	rootCmd.Flags().StringVar(&tracingConfig.AnonymizeSalt, "otel-anonymize-salt", "",
+		"Salt for --otel-anonymize. Use the same salt to compare traces of several instances or restarts. "+
+			"If empty, "+tracing.AnonymizeSaltEnv+" is used, or a random salt per process.")
 	fs := feature.Features()
 	for _, f := range fs {
 		rootCmd.Flags().AddFlagSet(f.Flags)

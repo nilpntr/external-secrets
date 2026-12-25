@@ -52,6 +52,7 @@ import (
 	"github.com/external-secrets/external-secrets/pkg/controllers/pushsecret/psmetrics"
 	"github.com/external-secrets/external-secrets/pkg/controllers/secretstore"
 	ctrlutil "github.com/external-secrets/external-secrets/pkg/controllers/util"
+	"github.com/external-secrets/external-secrets/pkg/tracing"
 	"github.com/external-secrets/external-secrets/runtime/esutils"
 	"github.com/external-secrets/external-secrets/runtime/esutils/resolvers"
 	"github.com/external-secrets/external-secrets/runtime/statemanager"
@@ -174,7 +175,14 @@ func shouldReconcilePushSecretUpdate(oldObj, newObj client.Object) bool {
 // move the current state of the cluster closer to the desired state.
 // For more details, check Reconcile and its Result here:
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/reconcile
-func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, err error) {
+	ctx, span := tracing.Start(ctx, "pushsecret.reconcile",
+		tracing.AttrNamespace.String(tracing.Anon("ns", req.Namespace)),
+		tracing.AttrPushSecretName.String(tracing.Anon("ps", req.Name)),
+	)
+	outcome := tracing.OutcomeError
+	defer func() { tracing.EndReconcile(span, outcome, err) }()
+
 	log := r.Log.WithValues("pushsecret", req.NamespacedName)
 
 	resourceLabels := ctrlmetrics.RefineNonConditionMetricLabels(map[string]string{"name": req.Name, "namespace": req.Namespace})
@@ -191,6 +199,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	if err := r.Get(ctx, req.NamespacedName, &ps); err != nil {
 		if apierrors.IsNotFound(err) {
+			outcome = tracing.OutcomeNotFound
 			return ctrl.Result{}, nil
 		}
 
@@ -203,6 +212,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	if r.shouldSkipClusterSecretStore(&ps) {
 		log.V(1).Info("skipping PushSecret, ClusterSecretStore feature is disabled")
+		outcome = tracing.OutcomeSkipped
 		return ctrl.Result{}, nil
 	}
 
@@ -213,7 +223,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	p := client.MergeFrom(ps.DeepCopy())
 	defer func() {
-		err := r.Client.Status().Patch(ctx, &ps, p)
+		patchCtx, patchSpan := tracing.Start(ctx, "pushsecret.update_status")
+		err := r.Client.Status().Patch(patchCtx, &ps, p)
+		tracing.End(patchSpan, client.IgnoreNotFound(err))
 		if err != nil && !apierrors.IsNotFound(err) {
 			log.Error(err, errPatchStatus)
 		}
@@ -226,6 +238,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				if err := r.Client.Update(ctx, &ps, &client.UpdateOptions{}); err != nil {
 					return ctrl.Result{}, fmt.Errorf(errCloudNotUpdateFinalizer, err)
 				}
+				outcome = tracing.OutcomeRequeued
 				return ctrl.Result{Requeue: true}, nil
 			}
 		} else if controllerutil.ContainsFinalizer(&ps, pushSecretFinalizer) {
@@ -240,6 +253,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				return ctrl.Result{}, fmt.Errorf("could not update finalizers: %w", err)
 			}
 
+			outcome = tracing.OutcomeDeleted
 			return ctrl.Result{}, nil
 		}
 	case esapi.PushSecretDeletionPolicyNone:
@@ -254,6 +268,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// do not push secrets for a PushSecret that is being deleted
 	if !ps.ObjectMeta.DeletionTimestamp.IsZero() {
+		outcome = tracing.OutcomeDeleted
 		return ctrl.Result{}, nil
 	}
 
@@ -264,6 +279,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if !shouldRefresh(ps) {
 		refreshInt = (ps.Spec.RefreshInterval.Duration - timeSinceLastRefresh) + 5*time.Second
 		log.V(1).Info("skipping refresh", "rv", ctrlutil.GetResourceVersion(ps.ObjectMeta), "nr", refreshInt.Seconds())
+		outcome = tracing.OutcomeSkipped
 		return ctrl.Result{RequeueAfter: refreshInt}, nil
 	}
 
@@ -283,9 +299,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				if err := r.handleSourceSecretDeleted(ctx, &ps, mgr); err != nil {
 					return ctrl.Result{}, err
 				}
+				outcome = tracing.OutcomeDeleted
 				return ctrl.Result{RequeueAfter: refreshInt}, nil
 			}
 			if cond := GetPushSecretCondition(ps.Status.Conditions, esapi.PushSecretReady); cond != nil && cond.Reason == esapi.ReasonSourceDeleted {
+				outcome = tracing.OutcomeSkipped
 				return ctrl.Result{RequeueAfter: refreshInt}, nil
 			}
 		}
@@ -313,6 +331,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	secretStores = removeUnmanagedStores(r, activeSecretStores)
 	// if no stores are managed by this controller
 	if len(secretStores) == 0 {
+		outcome = tracing.OutcomeUnmanaged
 		return ctrl.Result{}, nil
 	}
 
@@ -331,6 +350,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err != nil {
 			if errors.Is(err, locks.ErrConflict) {
 				log.Info("retry to acquire lock to update the secret later", "error", err)
+				outcome = tracing.OutcomeConflict
 				return ctrl.Result{Requeue: true}, nil
 			}
 
@@ -354,6 +374,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	r.markAsDone(&ps, allSyncedSecrets, start)
+	outcome = tracing.OutcomeSynced
 
 	return ctrl.Result{RequeueAfter: refreshInt}, nil
 }

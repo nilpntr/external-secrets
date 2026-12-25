@@ -1662,7 +1662,7 @@ func TestReconcileGenericTargetUsesLiveTarget(t *testing.T) {
 		resourceLabels := ctrlmetrics.RefineNonConditionMetricLabels(
 			map[string]string{"name": es.Name, "namespace": es.Namespace})
 		_, err := r.reconcileGenericTarget(context.Background(), es, logr.Discard(), time.Now(),
-			resourceLabels, esmetrics.GetCounterVec(esmetrics.SyncCallsErrorKey))
+			resourceLabels, esmetrics.GetCounterVec(esmetrics.SyncCallsErrorKey), new(""))
 		require.NoError(t, err)
 	}
 	liveTarget := func(t *testing.T) *unstructured.Unstructured {

@@ -46,6 +46,13 @@ reconciler.
 | `--tls-ciphers`                               | string   |         | comma separated list of tls ciphers allowed for the metrics server. This does not apply to TLS 1.3 as the ciphers are selected automatically. Insecure suites are rejected. Available suites: https://pkg.go.dev/crypto/tls#CipherSuites |
 | `--tls-min-version`                           | string   | Go default | minimum version of TLS supported for the metrics server (`1.2` or `1.3`).                                                                                       |
 | `--tls-curve-preferences`                     | strings  |         | comma separated list of TLS key exchange curves allowed for the metrics server. Use names like X25519, CurveP256, CurveP384, CurveP521, or a decimal CurveID. If omitted, Go defaults are used. |
+| `--enable-otel-tracing`                       | boolean  | false   | Enable OpenTelemetry tracing of reconciles, exported with OTLP over gRPC. See [Tracing](#tracing).                                                                 |
+| `--otel-endpoint`                             | string   |         | OTLP/gRPC collector endpoint, as `host:port` or as an `http(s)://` URL. If empty, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_ENDPOINT` are used. |
+| `--otel-insecure`                             | boolean  | false   | Disable TLS for the connection to the OTLP collector.                                                                                                              |
+| `--otel-sample-ratio`                         | float64  | 1       | Fraction of reconciles to trace, from 0 to 1. Values outside of this range are clamped.                                                                            |
+| `--otel-service-name`                         | string   | external-secrets | The `service.name` reported in traces.                                                                                                                             |
+| `--otel-anonymize`                            | boolean  | false   | Replace the names of namespaces, resources, stores, controller classes and remote keys in traces with salted hashes.                                               |
+| `--otel-anonymize-salt`                       | string   |         | Salt for `--otel-anonymize`. If empty, the `ESO_OTEL_ANONYMIZE_SALT` environment variable is used, or a random salt per process.                                   |
 
 ### Debug-level logging
 
@@ -58,6 +65,24 @@ Setting `--loglevel=debug` (Helm: `log.level: debug`) enables additional log lin
 - **ExternalSecret template render** -- logs `template render started` and `template render finished` for Secret and generic targets, with the ExternalSecret namespace/name but no template or secret values. An unmatched start in the previous pod's logs can help locate a render interrupted by an OOM kill, but logs may not flush before the process dies and multiple renders can run concurrently.
 
 These messages can be used to build alerting rules on destructive operations. The diff computation is skipped entirely when debug logging is not enabled, so there is no performance impact at the default log level.
+
+### Tracing
+
+With `--enable-otel-tracing`, every reconcile of an ExternalSecret, PushSecret, SecretStore or ClusterSecretStore is exported as a trace. For ExternalSecrets it has child spans for the main steps, such as provider calls, templating and Kubernetes writes. Tracing is off by default.
+
+```yaml
+extraArgs:
+  enable-otel-tracing: true
+  otel-endpoint: otel-collector.observability:4317
+  otel-insecure: true
+  otel-anonymize: true
+```
+
+Traces never contain secret values, rendered templates, credentials or error messages. Errors are reported as a category, such as `k8s_forbidden` or `provider_no_secret`. Spans created by provider SDKs are not exported.
+
+Traces do contain the names of namespaces, resources and stores, and the remote keys of secrets. With `--otel-anonymize` these are replaced with hashes such as `ns-3f9a1c0b7d42`. The `service.name` is not hashed, and `OTEL_RESOURCE_ATTRIBUTES` is ignored in this mode because it commonly holds pod and namespace names.
+
+The same name always gives the same hash within a process. To compare traces of several instances or across restarts, give them the same salt. Use a long random value and keep it secret: anyone who has it can check guesses of the original names. Prefer the `ESO_OTEL_ANONYMIZE_SALT` environment variable, set from a Secret, because flags are visible in the pod spec.
 
 ## Cert Controller Flags
 
