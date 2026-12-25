@@ -36,6 +36,8 @@ import (
 )
 
 // BuildManagedSecretClient creates a new client that only sees secrets with the "managed" label.
+// The secrets it returns only have the managedFields entries written by an ExternalSecret:
+// clear managedFields before an Update, see ManagedSecretCacheTransform.
 func BuildManagedSecretClient(mgr ctrl.Manager, namespace string) (client.Client, error) {
 	// secrets we manage will have the `reconcile.external-secrets.io/managed=true` label
 	managedLabelReq, _ := labels.NewRequirement(esv1.LabelManaged, selection.Equals, []string{esv1.LabelManagedValue})
@@ -49,7 +51,8 @@ func BuildManagedSecretClient(mgr ctrl.Manager, namespace string) (client.Client
 		Mapper:     mgr.GetRESTMapper(),
 		ByObject: map[client.Object]cache.ByObject{
 			&corev1.Secret{}: {
-				Label: managedLabelSelector,
+				Label:     managedLabelSelector,
+				Transform: ManagedSecretCacheTransform,
 			},
 		},
 		// this requires us to explicitly start an informer for each object type

@@ -18,8 +18,12 @@ limitations under the License.
 package esmetrics
 
 import (
+	"maps"
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
@@ -140,6 +144,47 @@ func UpdateExternalSecretCondition(es *esv1.ExternalSecret, condition *esv1.Exte
 	}
 
 	ctrlmetrics.SetConditionSeriesValues(externalSecretCondition, labelNamespace, labelName, string(condition.Type), string(condition.Status), lvs, value)
+}
+
+// extendedSyncSeries holds the label sets, other than the default one, that the sync series of an
+// ExternalSecret were published with. They depend on its labels, which are gone once it is deleted.
+// It stays empty unless extended metric labels are enabled.
+var extendedSyncSeries = struct {
+	sync.Mutex
+	labels map[types.NamespacedName][]prometheus.Labels
+}{labels: map[types.NamespacedName][]prometheus.Labels{}}
+
+// TrackSyncSeries records that the sync calls, sync errors and reconcile duration of an ExternalSecret
+// are published with the given labels, so that DeleteSyncSeries finds them.
+func TrackSyncSeries(namespace, name string, labels prometheus.Labels) {
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+
+	extendedSyncSeries.Lock()
+	defer extendedSyncSeries.Unlock()
+	for _, known := range extendedSyncSeries.labels[key] {
+		if maps.Equal(known, labels) {
+			return
+		}
+	}
+	extendedSyncSeries.labels[key] = append(extendedSyncSeries.labels[key], maps.Clone(labels))
+}
+
+// DeleteSyncSeries deletes the sync calls, sync errors and reconcile duration series of an ExternalSecret.
+// It deletes them by their exact labels, as DeletePartialMatch visits every series of the metric.
+func DeleteSyncSeries(namespace, name string) {
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+
+	extendedSyncSeries.Lock()
+	series := extendedSyncSeries.labels[key]
+	delete(extendedSyncSeries.labels, key)
+	extendedSyncSeries.Unlock()
+
+	series = append(series, ctrlmetrics.RefineNonConditionMetricLabels(map[string]string{"name": name, "namespace": namespace}))
+	for _, labels := range series {
+		GetCounterVec(SyncCallsKey).Delete(labels)
+		GetCounterVec(SyncCallsErrorKey).Delete(labels)
+		GetGaugeVec(ExternalSecretReconcileDurationKey).Delete(labels)
+	}
 }
 
 // GetCounterVec returns the counter vec for the given key.

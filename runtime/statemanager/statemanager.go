@@ -47,6 +47,9 @@ type Manager struct {
 	namespace string
 	resource  genapi.StatefulResource
 
+	// ownerKeyIndexed is true if client can list GeneratorStates by ownerKeyIndexField.
+	ownerKeyIndexed bool
+
 	queue []QueueItem
 }
 
@@ -66,16 +69,48 @@ func init() {
 	})
 }
 
+// ownerKeyIndexField is the field index of the GeneratorStates by their owner key label.
+const ownerKeyIndexField = ".metadata.labels.generatorOwnerKey"
+
+// IndexOwnerKey registers the field index that WithOwnerKeyIndex relies on.
+// It must be called once per manager, before the manager starts.
+func IndexOwnerKey(ctx context.Context, indexer client.FieldIndexer) error {
+	return indexer.IndexField(ctx, &genapi.GeneratorState{}, ownerKeyIndexField, indexOwnerKey)
+}
+
+func indexOwnerKey(state client.Object) []string {
+	if key := state.GetLabels()[genapi.GeneratorStateLabelOwnerKey]; key != "" {
+		return []string{key}
+	}
+	return nil
+}
+
+// Option configures a Manager.
+type Option func(*Manager)
+
+// WithOwnerKeyIndex sets whether the states are looked up by field index instead of by label.
+// A label selector makes the cache scan every GeneratorState in the namespace. Only enable it if
+// the client reads from the cache that IndexOwnerKey was called for.
+func WithOwnerKeyIndex(enabled bool) Option {
+	return func(m *Manager) {
+		m.ownerKeyIndexed = enabled
+	}
+}
+
 // New creates a new state manager instance with the given configuration.
 func New(ctx context.Context, client client.Client, scheme *runtime.Scheme, namespace string,
-	resource genapi.StatefulResource) *Manager {
-	return &Manager{
+	resource genapi.StatefulResource, opts ...Option) *Manager {
+	m := &Manager{
 		ctx:       ctx,
 		scheme:    scheme,
 		client:    client,
 		namespace: namespace,
 		resource:  resource,
 	}
+	for _, opt := range opts {
+		opt(m)
+	}
+	return m
 }
 
 // Rollback will rollback the enqueued operations.
@@ -225,13 +260,14 @@ func (m *Manager) disposeState(key string) error {
 
 // GetAllStates retrieves all the stored states for the given key.
 func (m *Manager) GetAllStates(key string) ([]genapi.GeneratorState, error) {
+	owner := ownerKey(m.resource, key)
+	var selector client.ListOption = client.MatchingLabels{genapi.GeneratorStateLabelOwnerKey: owner}
+	if m.ownerKeyIndexed {
+		selector = client.MatchingFields{ownerKeyIndexField: owner}
+	}
+
 	var stateList genapi.GeneratorStateList
-	if err := m.client.List(m.ctx, &stateList, &client.MatchingLabels{
-		genapi.GeneratorStateLabelOwnerKey: ownerKey(
-			m.resource,
-			key,
-		),
-	}, client.InNamespace(m.namespace)); err != nil {
+	if err := m.client.List(m.ctx, &stateList, selector, client.InNamespace(m.namespace)); err != nil {
 		return nil, err
 	}
 
@@ -240,20 +276,11 @@ func (m *Manager) GetAllStates(key string) ([]genapi.GeneratorState, error) {
 
 // GetLatestState returns the latest state for the given key.
 func (m *Manager) GetLatestState(key string) (*genapi.GeneratorState, error) {
-	var stateList genapi.GeneratorStateList
-	if err := m.client.List(m.ctx, &stateList, &client.MatchingLabels{
-		genapi.GeneratorStateLabelOwnerKey: ownerKey(
-			m.resource,
-			key,
-		),
-	}, client.InNamespace(m.namespace)); err != nil {
+	states, err := m.GetAllStates(key)
+	if err != nil {
 		return nil, err
 	}
-
-	if latestState := getLatest(stateList.Items); latestState != nil {
-		return latestState, nil
-	}
-	return nil, nil
+	return getLatest(states), nil
 }
 
 func getLatest(stateList []genapi.GeneratorState) *genapi.GeneratorState {

@@ -61,7 +61,8 @@ func (r *Reconciler) GetProviderSecretData(ctx context.Context, externalSecret *
 	// and if one fails we need to rollback all generated values from this iteration.
 	var genState *statemanager.Manager
 	if r.EnableGeneratorState {
-		genState = statemanager.New(ctx, r.Client, r.Scheme, externalSecret.Namespace, externalSecret)
+		genState = statemanager.New(ctx, r.Client, r.Scheme, externalSecret.Namespace, externalSecret,
+			statemanager.WithOwnerKeyIndex(r.generatorStateIndexEnabled))
 		defer func() {
 			// NoSecretErr does not make sense for the generator state.
 			// A generator is expected to always generate a secret.

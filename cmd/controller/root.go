@@ -117,7 +117,16 @@ const (
 	errCreateController = "unable to create controller"
 
 	tracingShutdownTimeout = 5 * time.Second
+
+	// maxLowVolumeConcurrency limits the workers of the controllers for resources that a cluster only
+	// has few of. --concurrent is sized for the ExternalSecrets and PushSecrets.
+	maxLowVolumeConcurrency = 4
 )
+
+// lowVolumeConcurrency returns the number of workers of a controller that has little to do.
+func lowVolumeConcurrency(concurrent int) int {
+	return max(1, min(concurrent, maxLowVolumeConcurrency))
+}
 
 func init() {
 	// kubernetes schemes
@@ -177,6 +186,7 @@ var rootCmd = &cobra.Command{
 			RenewDeadline:    &leaderElectionRenewDeadline,
 			RetryPeriod:      &leaderElectionRetryPeriod,
 		}
+		mgrOpts.Cache.DefaultTransform = ctrlcommon.DefaultCacheTransform
 		if namespace != "" {
 			mgrOpts.Cache.DefaultNamespaces = map[string]cache.Config{
 				namespace: {},
@@ -237,17 +247,21 @@ var rootCmd = &cobra.Command{
 				ControllerClass:   controllerClass,
 				RequeueInterval:   storeRequeueInterval,
 				PushSecretEnabled: enablePushSecretReconciler,
-			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
+			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(lowVolumeConcurrency(concurrent))); err != nil {
 				setupLog.Error(err, errCreateController, "controller", "ClusterSecretStore")
 				os.Exit(1)
 			}
+		}
+		genStateWorkers := 1
+		if enableGeneratorState {
+			genStateWorkers = lowVolumeConcurrency(concurrent)
 		}
 		if err = (&generatorstate.Reconciler{
 			Client:     mgr.GetClient(),
 			Log:        ctrl.Log.WithName("controllers").WithName("GeneratorState"),
 			Scheme:     mgr.GetScheme(),
 			RestConfig: mgr.GetConfig(),
-		}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
+		}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(genStateWorkers)); err != nil {
 			setupLog.Error(err, errCreateController, "controller", "GeneratorState")
 			os.Exit(1)
 		}
@@ -282,6 +296,9 @@ var rootCmd = &cobra.Command{
 				ClusterSecretStoreEnabled: enableClusterStoreReconciler,
 				RestConfig:                mgr.GetConfig(),
 				RequeueInterval:           time.Hour,
+				EnableGeneratorState:      enableGeneratorState,
+				// the ExternalSecret controller registers the index
+				GeneratorStateIndexed: enableGeneratorState,
 			}).SetupWithManager(cmd.Context(), mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
 				setupLog.Error(err, errCreateController, "controller", "PushSecret")
 				os.Exit(1)
@@ -295,7 +312,7 @@ var rootCmd = &cobra.Command{
 				Log:             ctrl.Log.WithName("controllers").WithName("ClusterExternalSecret"),
 				Scheme:          mgr.GetScheme(),
 				RequeueInterval: time.Hour,
-			}).SetupWithManager(cmd.Context(), mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
+			}).SetupWithManager(cmd.Context(), mgr, ctrlcommon.BuildControllerOptions(lowVolumeConcurrency(concurrent))); err != nil {
 				setupLog.Error(err, errCreateController, "controller", "ClusterExternalSecret")
 				os.Exit(1)
 			}
@@ -306,7 +323,7 @@ var rootCmd = &cobra.Command{
 			if err = (&clusterexternalsecret.LegacyNamespaceFinalizerReconciler{
 				Client: mgr.GetClient(),
 				Log:    ctrl.Log.WithName("controllers").WithName("LegacyNamespaceFinalizer"),
-			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
+			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(lowVolumeConcurrency(concurrent))); err != nil {
 				setupLog.Error(err, errCreateController, "controller", "LegacyNamespaceFinalizer")
 				os.Exit(1)
 			}
@@ -321,7 +338,7 @@ var rootCmd = &cobra.Command{
 				Scheme:          mgr.GetScheme(),
 				RequeueInterval: time.Hour,
 				Recorder:        mgr.GetEventRecorderFor("external-secrets-controller"),
-			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
+			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(lowVolumeConcurrency(concurrent))); err != nil {
 				setupLog.Error(err, errCreateController, "controller", "ClusterPushSecret")
 				os.Exit(1)
 			}

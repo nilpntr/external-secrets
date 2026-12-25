@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -81,6 +82,7 @@ var _ = BeforeSuite(func() {
 
 	k8sManager, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: scheme.Scheme,
+		Cache:  cache.Options{DefaultTransform: ctrlcommon.DefaultCacheTransform},
 		Metrics: server.Options{
 			BindAddress: "0", // avoid port collision when testing
 		},
@@ -118,6 +120,7 @@ var _ = BeforeSuite(func() {
 		Log:                                ctrl.Log.WithName("controllers").WithName("ExternalSecrets"),
 		RequeueInterval:                    time.Second,
 		ClusterSecretStoreEnabled:          true,
+		EnableGeneratorState:               true,
 		// Needed by the manifest-target specs. No other spec sets spec.target.manifest,
 		// so this only widens what the suite can reach.
 		AllowGenericTargets: true,

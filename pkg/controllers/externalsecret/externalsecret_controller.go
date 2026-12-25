@@ -64,6 +64,7 @@ import (
 	"github.com/external-secrets/external-secrets/pkg/tracing"
 	"github.com/external-secrets/external-secrets/runtime/esutils"
 	"github.com/external-secrets/external-secrets/runtime/esutils/resolvers"
+	"github.com/external-secrets/external-secrets/runtime/statemanager"
 
 	// Loading registered generators.
 	_ "github.com/external-secrets/external-secrets/pkg/register"
@@ -203,6 +204,9 @@ type Reconciler struct {
 
 	// ownerIndexEnabled is true if MetadataReader can list Secrets by indexSecretOwnerField.
 	ownerIndexEnabled bool
+
+	// generatorStateIndexEnabled is true if Client can list GeneratorStates by their owner key.
+	generatorStateIndexEnabled bool
 }
 
 // Reconcile implements the main reconciliation loop
@@ -222,7 +226,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	syncCallsError := esmetrics.GetCounterVec(esmetrics.SyncCallsErrorKey)
 
 	// use closures to dynamically update resourceLabels
+	deleted := false
 	defer func() {
+		// this would create the series again that were deleted with the ExternalSecret
+		if deleted {
+			return
+		}
 		esmetrics.GetGaugeVec(esmetrics.ExternalSecretReconcileDurationKey).With(resourceLabels).Set(float64(time.Since(start)))
 		esmetrics.GetCounterVec(esmetrics.SyncCallsKey).With(resourceLabels).Inc()
 	}()
@@ -242,6 +251,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 			r.supersededVersions.Delete(req.NamespacedName)
 			r.unpersistedRefreshes.Delete(req.NamespacedName)
 			r.noOpSnapshots.Delete(req.NamespacedName)
+
+			deleted = true
+			esmetrics.DeleteSyncSeries(req.Namespace, req.Name)
 
 			// NOTE: this does not actually set the condition on the ExternalSecret, because it does not exist
 			//       this is a hack to disable metrics for deleted ExternalSecrets, see:
@@ -309,6 +321,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	// if extended metrics is enabled, refine the time series vector
 	if ctrlmetrics.ExtendedMetricLabelsEnabled() && len(externalSecret.Labels) > 0 {
 		resourceLabels = ctrlmetrics.RefineLabels(resourceLabels, externalSecret.Labels)
+		esmetrics.TrackSyncSeries(req.Namespace, req.Name, resourceLabels)
 	}
 
 	// skip this ExternalSecret if it uses any (Cluster) SecretStore not managed by this controller
@@ -1518,6 +1531,7 @@ func (r *Reconciler) updateSecret(
 			// we need to update the metadata, regardless of if the immutable data was changed
 			// NOTE: we are using the `existingSecret` object here, as we ONLY want to update the metadata,
 			//       and we previously copied the metadata from the `updatedSecret` object
+			existingSecret.ManagedFields = nil // see the other Update below
 			if err := r.Update(ctx, existingSecret, client.FieldOwner(fqdn)); err != nil {
 				// if we get a conflict, we should return early to requeue immediately
 				// note, we don't wrap this error so we can handle it in the caller
@@ -1544,6 +1558,10 @@ func (r *Reconciler) updateSecret(
 	}
 
 	// update the secret
+	// NOTE: the managed secret cache drops the managedFields entries of other field managers. The API server
+	//       takes the managedFields of an update as they are, so sending them would drop those entries for real.
+	//       If there are none, it keeps the live ones.
+	updatedSecret.ManagedFields = nil
 	if err := r.Update(ctx, updatedSecret, client.FieldOwner(fqdn)); err != nil {
 		// if we get a conflict, we should return early to requeue immediately
 		// note, we don't wrap this error so we can handle it in the caller
@@ -2015,6 +2033,12 @@ func (r *Reconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, opt
 			return err
 		}
 		r.ownerIndexEnabled = true
+	}
+	if r.EnableGeneratorState {
+		if err := statemanager.IndexOwnerKey(ctx, mgr.GetFieldIndexer()); err != nil {
+			return err
+		}
+		r.generatorStateIndexEnabled = true
 	}
 	// Initialize informer manager only if generic targets are allowed
 	if r.AllowGenericTargets && r.informerManager == nil {

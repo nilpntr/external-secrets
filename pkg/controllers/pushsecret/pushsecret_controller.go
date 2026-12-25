@@ -89,6 +89,11 @@ type Reconciler struct {
 	RequeueInterval           time.Duration
 	ControllerClass           string
 	ClusterSecretStoreEnabled bool
+	// EnableGeneratorState stores the state of generators in GeneratorStates. The GeneratorState
+	// controller must run then, as it is what cleans them up.
+	EnableGeneratorState bool
+	// GeneratorStateIndexed must only be set if statemanager.IndexOwnerKey was called for the cache of Client.
+	GeneratorStateIndexed bool
 }
 
 // storeInfo holds the identifying attributes of a secret store for per-store processing.
@@ -690,19 +695,23 @@ const defaultGeneratorStateKey = "__pushsecret"
 
 func (r *Reconciler) resolveSecrets(ctx context.Context, ps *esapi.PushSecret) ([]v1.Secret, error) {
 	var err error
-	generatorState := statemanager.New(ctx, r.Client, r.Scheme, ps.Namespace, ps)
-	defer func() {
-		if err != nil {
-			if err := generatorState.Rollback(); err != nil {
-				r.Log.Error(err, "error rolling back generator state")
-			}
+	var generatorState *statemanager.Manager
+	if r.EnableGeneratorState {
+		generatorState = statemanager.New(ctx, r.Client, r.Scheme, ps.Namespace, ps,
+			statemanager.WithOwnerKeyIndex(r.GeneratorStateIndexed))
+		defer func() {
+			if err != nil {
+				if err := generatorState.Rollback(); err != nil {
+					r.Log.Error(err, "error rolling back generator state")
+				}
 
-			return
-		}
-		if err := generatorState.Commit(); err != nil {
-			r.Log.Error(err, "error committing generator state")
-		}
-	}()
+				return
+			}
+			if err := generatorState.Commit(); err != nil {
+				r.Log.Error(err, "error committing generator state")
+			}
+		}()
+	}
 
 	switch {
 	case ps.Spec.Selector.Secret != nil && ps.Spec.Selector.Secret.Name != "":
@@ -711,7 +720,9 @@ func (r *Reconciler) resolveSecrets(ctx context.Context, ps *esapi.PushSecret) (
 		if err := r.Client.Get(ctx, secretName, secret); err != nil {
 			return nil, err
 		}
-		generatorState.EnqueueFlagLatestStateForGC(defaultGeneratorStateKey)
+		if generatorState != nil {
+			generatorState.EnqueueFlagLatestStateForGC(defaultGeneratorStateKey)
+		}
 
 		return []v1.Secret{*secret}, nil
 	case ps.Spec.Selector.GeneratorRef != nil:
