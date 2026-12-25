@@ -525,3 +525,58 @@ func TestSecretReadCacheConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+type namespaceScopedMetaReader struct {
+	allowedNamespace string
+	inner            client.Reader
+}
+
+func (r *namespaceScopedMetaReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if key.Namespace != r.allowedNamespace {
+		return fmt.Errorf("namespace %q is not watched by this cache", key.Namespace)
+	}
+	return r.inner.Get(ctx, key, obj, opts...)
+}
+
+func (r *namespaceScopedMetaReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return r.inner.List(ctx, list, opts...)
+}
+
+func TestSecretReadCacheNamespaceScopedMetadataReader(t *testing.T) {
+	inScope := makeTestSecret("tenant-a", "auth", "uid-a", "10", map[string][]byte{"token": []byte("in-scope")})
+	outOfScope := makeTestSecret("tenant-b", "shared", "uid-b", "20", map[string][]byte{"token": []byte("out-of-scope")})
+	backend := newFakeSecretBackend(t, inScope, outOfScope)
+	metaReader := &namespaceScopedMetaReader{
+		allowedNamespace: "tenant-a",
+		inner:            backend,
+	}
+	cached := NewSecretReadCacheClientWithMetadataReader(backend, metaReader, 16)
+
+	// In-scope Secret is cached and served via metadata RV validation without repeat base GETs.
+	for range 3 {
+		got := &corev1.Secret{}
+		if err := cached.Get(context.Background(), client.ObjectKey{Namespace: "tenant-a", Name: "auth"}, got); err != nil {
+			t.Fatalf("in-scope Get() error = %v", err)
+		}
+		if string(got.Data["token"]) != "in-scope" {
+			t.Fatalf("in-scope token = %q, want in-scope", got.Data["token"])
+		}
+	}
+	if backend.secretGets.Load() != 1 {
+		t.Fatalf("in-scope underlying Secret GETs = %d, want 1", backend.secretGets.Load())
+	}
+
+	// Out-of-scope Secret gracefully falls back to base client when namespace-scoped cache rejects metadata lookup.
+	for range 2 {
+		got := &corev1.Secret{}
+		if err := cached.Get(context.Background(), client.ObjectKey{Namespace: "tenant-b", Name: "shared"}, got); err != nil {
+			t.Fatalf("out-of-scope Get() error = %v", err)
+		}
+		if string(got.Data["token"]) != "out-of-scope" {
+			t.Fatalf("out-of-scope token = %q, want out-of-scope", got.Data["token"])
+		}
+	}
+	if backend.secretGets.Load() != 3 {
+		t.Fatalf("out-of-scope should fall back cleanly to base GETs: total = %d, want 3", backend.secretGets.Load())
+	}
+}

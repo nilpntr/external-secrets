@@ -37,7 +37,13 @@ func transformTestMeta() metav1.ObjectMeta {
 	now := metav1.Now()
 	return metav1.ObjectMeta{
 		Name: "name", Namespace: "ns", UID: "uid", ResourceVersion: "7", Generation: 3,
-		Labels:            map[string]string{esv1.LabelManaged: esv1.LabelManagedValue},
+		Labels: map[string]string{
+			esv1.LabelManaged:        esv1.LabelManagedValue,
+			esv1.LabelOwner:          "owner-hash",
+			labelExternalSecretsType: "webhook",
+			"tenant.example/team":    "payments",
+			"helm.sh/chart":          "my-app-1.0.0",
+		},
 		OwnerReferences:   []metav1.OwnerReference{{Kind: "ExternalSecret", Name: "es"}},
 		DeletionTimestamp: &now,
 		Finalizers:        []string{"finalizer"},
@@ -66,6 +72,11 @@ func TestDefaultCacheTransform(t *testing.T) {
 			want: func(m *metav1.ObjectMeta) {
 				m.ManagedFields = nil
 				m.Annotations = map[string]string{esv1.AnnotationDataHash: "hash"}
+				m.Labels = map[string]string{
+					esv1.LabelManaged:        esv1.LabelManagedValue,
+					esv1.LabelOwner:          "owner-hash",
+					labelExternalSecretsType: "webhook",
+				}
 			},
 		},
 		"Namespace": {
@@ -107,6 +118,44 @@ func TestDefaultCacheTransformWithoutMetadata(t *testing.T) {
 		_, err := DefaultCacheTransform(obj)
 		require.NoError(t, err)
 	}
+}
+
+func TestDefaultCacheTransformDropsUnrelatedPartialLabels(t *testing.T) {
+	origLabels := map[string]string{
+		"app.kubernetes.io/name":     "unrelated-app",
+		"app.kubernetes.io/instance": "prod",
+		"tenant.example/cost-center": "cc-42",
+	}
+	meta := &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "unrelated-secret",
+			Namespace: "tenant-a",
+			Labels:    origLabels,
+		},
+	}
+
+	got, err := DefaultCacheTransform(meta)
+	require.NoError(t, err)
+	assert.Nil(t, got.(*metav1.PartialObjectMetadata).Labels, "unrelated labels should be dropped to nil")
+	assert.Len(t, origLabels, 3, "original map must not be mutated in place")
+
+	// When a known label is present, only known labels are copied into a fresh map.
+	origManaged := map[string]string{
+		esv1.LabelManaged:     esv1.LabelManagedValue,
+		"tenant.example/team": "platform",
+	}
+	managed := &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "managed-secret",
+			Namespace: "tenant-a",
+			Labels:    origManaged,
+		},
+	}
+	got, err = DefaultCacheTransform(managed)
+	require.NoError(t, err)
+	gotLabels := got.(*metav1.PartialObjectMetadata).Labels
+	assert.Equal(t, map[string]string{esv1.LabelManaged: esv1.LabelManagedValue}, gotLabels)
+	assert.Len(t, origManaged, 2, "must allocate a fresh map so the oversized backing table can be freed")
 }
 
 func TestCacheTransformsLeaveOthersAlone(t *testing.T) {

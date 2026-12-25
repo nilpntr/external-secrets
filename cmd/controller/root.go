@@ -432,9 +432,9 @@ func init() {
 		"Enable a direct API read when the partial Secret cache and managed Secret cache disagree. Disable to rely on cache retry only.",
 	)
 	rootCmd.Flags().DurationVar(&storeRequeueInterval, "store-requeue-interval", time.Minute*5, "Default Time duration between reconciling (Cluster)SecretStores")
-	rootCmd.Flags().DurationVar(&statusRefreshFlushInterval, "status-refresh-flush-interval", 5*time.Minute,
+	rootCmd.Flags().DurationVar(&statusRefreshFlushInterval, "status-refresh-flush-interval", 0,
 		"How old status.refreshTime of an ExternalSecret may get before a refresh that changed nothing else writes it again. 0 writes it on every refresh.")
-	rootCmd.Flags().DurationVar(&providerCoalesceTTL, "provider-coalesce-ttl", 2*time.Second,
+	rootCmd.Flags().DurationVar(&providerCoalesceTTL, "provider-coalesce-ttl", 0,
 		"Maximum age of a coalesced provider read response shared across ExternalSecrets. 0 disables coalescing.")
 	rootCmd.Flags().BoolVar(&enableFloodGate, "enable-flood-gate", true, "Enable flood gate. External secret will be reconciled only if the ClusterStore or Store have an healthy or unknown state.")
 	rootCmd.Flags().BoolVar(&enableGeneratorState, "enable-generator-state", true, "Whether the Controller should manage GeneratorState")

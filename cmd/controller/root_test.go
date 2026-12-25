@@ -27,3 +27,13 @@ func TestLowVolumeConcurrency(t *testing.T) {
 		require.Equal(t, want, lowVolumeConcurrency(concurrent), "--concurrent=%d", concurrent)
 	}
 }
+
+func TestDefaultStalenessFlagsOptIn(t *testing.T) {
+	statusFlag := rootCmd.Flags().Lookup("status-refresh-flush-interval")
+	require.NotNil(t, statusFlag)
+	require.Equal(t, "0s", statusFlag.DefValue)
+
+	coalesceFlag := rootCmd.Flags().Lookup("provider-coalesce-ttl")
+	require.NotNil(t, coalesceFlag)
+	require.Equal(t, "0s", coalesceFlag.DefValue)
+}

@@ -28,11 +28,14 @@ import (
 	"github.com/external-secrets/external-secrets/pkg/controllers/templating"
 )
 
+const labelExternalSecretsType = "external-secrets.io/type"
+
 // DefaultCacheTransform drops metadata that no controller reads from objects before they are cached.
 //
 // Objects read from the cache are written back, so it only drops what a write cannot lose:
 //   - managedFields: the API server keeps the live ones if an update has none.
-//   - annotations of PartialObjectMetadata and Namespaces: these are only ever patched, never updated.
+//   - annotations and unused labels of PartialObjectMetadata, and last-applied annotations of
+//     Namespaces: these are only ever patched, never updated.
 //
 // Full Secrets and unstructured objects are left alone, because the ExternalSecret controller
 // reads their managedFields. So is every type that is not listed here.
@@ -41,6 +44,7 @@ func DefaultCacheTransform(obj any) (any, error) {
 	case *metav1.PartialObjectMetadata:
 		o.ManagedFields = nil
 		o.Annotations = onlyDataHash(o.Annotations)
+		o.Labels = onlyKnownMetadataLabels(o.Labels)
 	case *corev1.Namespace:
 		o.ManagedFields = nil
 		delete(o.Annotations, corev1.LastAppliedConfigAnnotation)
@@ -65,6 +69,25 @@ func onlyDataHash(annotations map[string]string) map[string]string {
 		return nil
 	}
 	return map[string]string{esv1.AnnotationDataHash: hash}
+}
+
+// onlyKnownMetadataLabels returns a fresh small map keeping only the labels controllers read
+// from PartialObjectMetadata, freeing the backing hash table of arbitrary tenant labels on
+// unrelated Secrets.
+func onlyKnownMetadataLabels(labels map[string]string) map[string]string {
+	if len(labels) == 0 {
+		return nil
+	}
+	var kept map[string]string
+	for _, key := range [...]string{esv1.LabelManaged, esv1.LabelOwner, labelExternalSecretsType} {
+		if val, ok := labels[key]; ok {
+			if kept == nil {
+				kept = make(map[string]string, 3)
+			}
+			kept[key] = val
+		}
+	}
+	return kept
 }
 
 // ManagedSecretCacheTransform drops the managedFields entries of a Secret that were not written by an
