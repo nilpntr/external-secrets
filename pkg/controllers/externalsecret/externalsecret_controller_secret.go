@@ -31,6 +31,7 @@ import (
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
 	genv1alpha1 "github.com/external-secrets/external-secrets/apis/generators/v1alpha1"
 	"github.com/external-secrets/external-secrets/pkg/controllers/secretstore"
+	"github.com/external-secrets/external-secrets/pkg/tracing"
 	"github.com/external-secrets/external-secrets/runtime/decoding"
 	"github.com/external-secrets/external-secrets/runtime/esutils"
 	"github.com/external-secrets/external-secrets/runtime/esutils/resolvers"
@@ -42,6 +43,9 @@ import (
 
 // GetProviderSecretData returns the provider's secret data with the provided ExternalSecret.
 func (r *Reconciler) GetProviderSecretData(ctx context.Context, externalSecret *esv1.ExternalSecret) (providerData map[string][]byte, err error) {
+	ctx, span := tracing.Start(ctx, spanGetProviderData)
+	defer func() { tracing.End(span, err) }()
+
 	// We MUST NOT create multiple instances of a provider client (mostly due to limitations with GCP)
 	// Clientmanager keeps track of the client instances
 	// that are created during the fetching process and closes clients
@@ -129,7 +133,9 @@ func (r *Reconciler) handleSecretData(ctx context.Context, externalSecret *esv1.
 	}
 
 	// get a single secret from the store
-	secretData, err := client.GetSecret(ctx, secretRef.RemoteRef)
+	callCtx, span := startProviderSpan(ctx, providerOpGetSecret, externalSecret.Spec.SecretStoreRef, toStoreGenSourceRef(secretRef.SourceRef), secretRef.RemoteRef.Key)
+	secretData, err := client.GetSecret(callCtx, secretRef.RemoteRef)
+	tracing.End(span, err)
 	if err != nil {
 		return err
 	}
@@ -183,7 +189,9 @@ func (r *Reconciler) handleGenerateSecrets(
 			return nil, fmt.Errorf("unable to get latest state: %w", err)
 		}
 	}
-	secretMap, newState, err := impl.Generate(ctx, generatorResource, r.Client, namespace)
+	callCtx, span := startGeneratorSpan(ctx, remoteRef.SourceRef.GeneratorRef)
+	secretMap, newState, err := impl.Generate(callCtx, generatorResource, r.Client, namespace)
+	tracing.End(span, err)
 	if err != nil {
 		return nil, fmt.Errorf(errGenerate, err)
 	}
@@ -231,7 +239,9 @@ func (r *Reconciler) handleExtractSecrets(
 	}
 
 	// get multiple secrets from the store
-	secretMap, err := client.GetSecretMap(ctx, *remoteRef.Extract)
+	callCtx, span := startProviderSpan(ctx, providerOpGetSecretMap, externalSecret.Spec.SecretStoreRef, remoteRef.SourceRef, remoteRef.Extract.Key)
+	secretMap, err := client.GetSecretMap(callCtx, *remoteRef.Extract)
+	tracing.End(span, err)
 	if err != nil {
 		return nil, err
 	}
@@ -282,7 +292,9 @@ func (r *Reconciler) handleFindAllSecrets(
 	}
 
 	// get all secrets from the store that match the selector
-	secretMap, err := client.GetAllSecrets(ctx, *remoteRef.Find)
+	callCtx, span := startProviderSpan(ctx, providerOpGetAllSecrets, externalSecret.Spec.SecretStoreRef, remoteRef.SourceRef, "")
+	secretMap, err := client.GetAllSecrets(callCtx, *remoteRef.Find)
+	tracing.End(span, err)
 	if err != nil {
 		return nil, fmt.Errorf("error getting all secrets: %w", err)
 	}

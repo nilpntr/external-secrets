@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"go.opentelemetry.io/otel/trace"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/fields"
@@ -37,6 +38,7 @@ import (
 	esv1alpha1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1alpha1"
 	"github.com/external-secrets/external-secrets/pkg/controllers/secretstore/metrics"
 	ctrlutil "github.com/external-secrets/external-secrets/pkg/controllers/util"
+	"github.com/external-secrets/external-secrets/pkg/tracing"
 
 	// Load registered providers.
 	_ "github.com/external-secrets/external-secrets/pkg/register"
@@ -69,6 +71,17 @@ type Opts struct {
 }
 
 func reconcile(ctx context.Context, req ctrl.Request, ss esapi.GenericStore, cl client.Client, isPushSecretEnabled bool, log logr.Logger, opts Opts) (ctrl.Result, error) {
+	ctx, span := tracing.Start(ctx, "secretstore.reconcile",
+		tracing.AttrNamespace.String(tracing.Anon("ns", req.Namespace)),
+		tracing.AttrStoreKind.String(ss.GetKind()),
+		tracing.AttrStoreName.String(tracing.Anon("store", req.Name)),
+	)
+	result, err := reconcileStore(ctx, req, ss, cl, isPushSecretEnabled, log, opts)
+	tracing.End(span, err)
+	return result, err
+}
+
+func reconcileStore(ctx context.Context, req ctrl.Request, ss esapi.GenericStore, cl client.Client, isPushSecretEnabled bool, log logr.Logger, opts Opts) (ctrl.Result, error) {
 	if !ShouldProcessStore(ss, opts.ControllerClass) {
 		log.V(1).Info("skip store")
 		return ctrl.Result{}, nil
@@ -126,6 +139,9 @@ func reconcile(ctx context.Context, req ctrl.Request, ss esapi.GenericStore, cl 
 	// we have to patch the status
 	log.V(1).Info("validating")
 	err := validateStore(ctx, req.Namespace, opts.ControllerClass, ss, cl, opts.GaugeVecGetter, opts.Recorder)
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		span.SetAttributes(tracing.AttrStoreValid.Bool(err == nil))
+	}
 	if err != nil {
 		log.Error(err, "unable to validate store")
 		// in case of validation status unknown, validateStore will mark
@@ -213,7 +229,9 @@ func validateStore(ctx context.Context, namespace, controllerClass string, store
 		recorder.Event(store, v1.EventTypeWarning, reason, msg)
 		return fmt.Errorf(errStoreClient, err)
 	}
+	_, span := tracing.Start(ctx, "secretstore.validate")
 	validationResult, err := cl.Validate()
+	tracing.End(span, err)
 	if err != nil {
 		if validationResult == esapi.ValidationResultUnknown {
 			cond := NewSecretStoreCondition(esapi.SecretStoreReady, v1.ConditionTrue, esapi.ReasonValidationUnknown, errValidationUnknownMsg)
