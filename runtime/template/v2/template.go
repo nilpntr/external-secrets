@@ -74,6 +74,38 @@ func FuncMap() tpl.FuncMap {
 	return tplFuncs
 }
 
+// FuncsFor returns the entries of FuncMap whose names occur in text, or nil if there are none.
+// Registering the full map is expensive: text/template copies it into every new template.
+//
+// The scan does not parse text, so names in literals, strings and comments match too. The result
+// is always a superset of the functions text can call, provided its left delimiter does not end
+// in an ASCII letter, digit or underscore (which would hide a name written directly after it).
+func FuncsFor(text string) tpl.FuncMap {
+	var funcs tpl.FuncMap
+	for i := 0; i < len(text); i++ {
+		if !isIdentByte(text[i]) {
+			continue
+		}
+		start := i
+		for i < len(text) && isIdentByte(text[i]) {
+			i++
+		}
+		name := text[start:i]
+		if fn, ok := tplFuncs[name]; ok {
+			if funcs == nil {
+				funcs = make(tpl.FuncMap)
+			}
+			funcs[name] = fn
+		}
+	}
+	return funcs
+}
+
+// isIdentByte reports whether b can be part of a function name. All names in tplFuncs are ASCII.
+func isIdentByte(b byte) bool {
+	return b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}
+
 const (
 	errParse        = "unable to parse template at key %s: %s"
 	errExecute      = "unable to execute template at key %s: %s"
@@ -113,6 +145,15 @@ func applyToTarget(k string, val []byte, target string, obj client.Object) error
 		labels[k] = string(val)
 		obj.SetLabels(labels)
 	case "data":
+		// Secrets hold raw bytes, so set the key directly. Converting the whole
+		// object to unstructured and back for every key is expensive.
+		if s, ok := obj.(*corev1.Secret); ok {
+			if s.Data == nil {
+				s.Data = make(map[string][]byte)
+			}
+			s.Data[k] = val
+			break
+		}
 		if err := setField(obj, "data", k, val); err != nil {
 			return fmt.Errorf("failed to set data field on object: %w", err)
 		}
@@ -144,7 +185,7 @@ func applyToTarget(k string, val []byte, target string, obj client.Object) error
 	return nil
 }
 
-func valueScopeApply(tplMap, data map[string][]byte, target string, secret client.Object, decodingStrategy esapi.ExternalSecretDecodingStrategy) error {
+func valueScopeApply(tplMap map[string][]byte, data map[string]string, target string, secret client.Object, decodingStrategy esapi.ExternalSecretDecodingStrategy) error {
 	for k, v := range tplMap {
 		val, err := execute(k, string(v), data)
 		if err != nil {
@@ -161,7 +202,7 @@ func valueScopeApply(tplMap, data map[string][]byte, target string, secret clien
 	return nil
 }
 
-func mapScopeApply(tpl string, data map[string][]byte, target string, secret client.Object, decodingStrategy esapi.ExternalSecretDecodingStrategy) error {
+func mapScopeApply(tpl string, data map[string]string, target string, secret client.Object, decodingStrategy esapi.ExternalSecretDecodingStrategy) error {
 	val, err := execute(tpl, tpl, data)
 	if err != nil {
 		return fmt.Errorf(errExecute, tpl, err)
@@ -207,16 +248,21 @@ func Execute(tpl, data map[string][]byte, scope esapi.TemplateScope, target stri
 	if tpl == nil {
 		return nil
 	}
+	// Shared by all templates below: no template function can modify a map[string]string.
+	strValData := make(map[string]string, len(data))
+	for k, v := range data {
+		strValData[k] = string(v)
+	}
 	switch scope {
 	case esapi.TemplateScopeKeysAndValues:
 		for _, v := range tpl {
-			err := mapScopeApply(string(v), data, target, secret, valueDecodingStrategy)
+			err := mapScopeApply(string(v), strValData, target, secret, valueDecodingStrategy)
 			if err != nil {
 				return err
 			}
 		}
 	case esapi.TemplateScopeValues:
-		err := valueScopeApply(tpl, data, target, secret, valueDecodingStrategy)
+		err := valueScopeApply(tpl, strValData, target, secret, valueDecodingStrategy)
 		if err != nil {
 			return err
 		}
@@ -226,21 +272,31 @@ func Execute(tpl, data map[string][]byte, scope esapi.TemplateScope, target stri
 	return nil
 }
 
-func execute(k, val string, data map[string][]byte) ([]byte, error) {
-	strValData := make(map[string]string, len(data))
-	for k := range data {
-		strValData[k] = string(data[k])
+func execute(k, val string, data map[string]string) ([]byte, error) {
+	if leftDelim != "" && !strings.Contains(val, leftDelim) {
+		result, err := ExecuteLiteral(val)
+		if err != nil {
+			return nil, fmt.Errorf(errExecute, k, err)
+		}
+		return result, nil
 	}
 
-	t, err := tpl.New(k).
+	t := tpl.New(k).
 		Option("missingkey=error").
-		Funcs(tplFuncs).
-		Delims(leftDelim, rightDelim).
-		Parse(val)
+		Delims(leftDelim, rightDelim)
+	funcs := FuncsFor(val)
+	if leftDelim != "" && isIdentByte(leftDelim[len(leftDelim)-1]) {
+		// FuncsFor cannot see a name that directly follows such a delimiter.
+		funcs = tplFuncs
+	}
+	if len(funcs) > 0 {
+		t = t.Funcs(funcs)
+	}
+	t, err := t.Parse(val)
 	if err != nil {
 		return nil, fmt.Errorf(errParse, k, err)
 	}
-	result, err := ExecuteTemplate(t, strValData)
+	result, err := ExecuteTemplate(t, data)
 	if err != nil {
 		return nil, fmt.Errorf(errExecute, k, err)
 	}
@@ -258,16 +314,33 @@ func ExecuteTemplate(t *tpl.Template, data any) ([]byte, error) {
 	return buf.data.Bytes(), nil
 }
 
+// ExecuteLiteral renders text that contains no template actions. It returns the same
+// result as parsing text and passing it to ExecuteTemplate, including the output limit.
+func ExecuteLiteral(text string) ([]byte, error) {
+	if len(text) > sprig.MaxGeneratedBytes {
+		return nil, errOutputLimit()
+	}
+	if text == "" {
+		return nil, nil
+	}
+	return []byte(text), nil
+}
+
+func errOutputLimit() error {
+	return fmt.Errorf("template output exceeds %d bytes", sprig.MaxGeneratedBytes)
+}
+
 type limitedBuffer struct{ data bytes.Buffer }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	if len(p) > sprig.MaxGeneratedBytes-b.data.Len() {
-		return 0, fmt.Errorf("template output exceeds %d bytes", sprig.MaxGeneratedBytes)
+		return 0, errOutputLimit()
 	}
 	return b.data.Write(p)
 }
 
-// setData sets the data field of the object.
+// setField sets key k in the given top-level field of the object.
+// The data field of a Secret is handled by applyToTarget.
 func setField(obj client.Object, field, k string, val []byte) error {
 	m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 	if err != nil {
@@ -282,16 +355,8 @@ func setField(obj client.Object, field, k string, val []byte) error {
 		return fmt.Errorf("failed to convert data to map[string][]byte")
 	}
 
-	// Secrets require base64-encoded []byte values in the data field
-	// Other resources (ConfigMaps, custom resources) need plain string values
-	_, isSecret := obj.(*corev1.Secret)
-	if isSecret {
-		// For Secrets, keep as []byte (will be base64-encoded during serialization)
-		specMap[k] = val
-	} else {
-		// For generic (ConfigMaps, custom resources), use plain strings
-		specMap[k] = string(val)
-	}
+	// ConfigMaps and custom resources need plain string values.
+	specMap[k] = string(val)
 	m[field] = specMap
 
 	// Convert back to the original object type

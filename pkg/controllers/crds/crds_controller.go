@@ -34,6 +34,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -82,7 +83,7 @@ type Reconciler struct {
 	// the controller is ready when all crds are injected
 	// and the controller is elected as leader
 	leaderChan       <-chan struct{}
-	leaderElected    bool
+	leaderElected    atomic.Bool
 	readyStatusMapMu *sync.Mutex
 	readyStatusMap   map[string]bool
 }
@@ -128,19 +129,20 @@ type CertInfo struct {
 // Reconcile handles the reconciliation logic for CRDs.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := r.Log.WithValues("CustomResourceDefinition", req.NamespacedName)
-	if slices.Contains(r.CrdResources, req.NamespacedName.Name) {
-		err := r.updateCRD(logr.NewContext(ctx, log), req)
-		if err != nil {
-			log.Error(err, "failed to inject conversion webhook")
-			r.readyStatusMapMu.Lock()
-			r.readyStatusMap[req.NamespacedName.Name] = false
-			r.readyStatusMapMu.Unlock()
-			return ctrl.Result{}, err
-		}
-		r.readyStatusMapMu.Lock()
-		r.readyStatusMap[req.NamespacedName.Name] = true
-		r.readyStatusMapMu.Unlock()
+	if !slices.Contains(r.CrdResources, req.NamespacedName.Name) {
+		return ctrl.Result{}, nil
 	}
+	err := r.updateCRD(logr.NewContext(ctx, log), req)
+	if err != nil {
+		log.Error(err, "failed to inject conversion webhook")
+		r.readyStatusMapMu.Lock()
+		r.readyStatusMap[req.NamespacedName.Name] = false
+		r.readyStatusMapMu.Unlock()
+		return ctrl.Result{}, err
+	}
+	r.readyStatusMapMu.Lock()
+	r.readyStatusMap[req.NamespacedName.Name] = true
+	r.readyStatusMapMu.Unlock()
 	return ctrl.Result{RequeueAfter: r.RequeueInterval}, nil
 }
 
@@ -149,10 +151,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 func (r *Reconciler) ReadyCheck(_ *http.Request) error {
 	// skip readiness check if we're not leader
 	// as we depend on caches and being able to reconcile Webhooks
-	if !r.leaderElected {
+	if !r.leaderElected.Load() {
 		select {
 		case <-r.leaderChan:
-			r.leaderElected = true
+			r.leaderElected.Store(true)
 		default:
 			return nil
 		}

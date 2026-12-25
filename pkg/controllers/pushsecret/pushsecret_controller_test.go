@@ -2951,6 +2951,15 @@ var _ = Describe("mergeDataEntries unit tests", func() {
 			Expect(result).To(HaveLen(2))
 		})
 
+		It("should resolve template functions in transform rewrites", func() {
+			rewrite, err := compileRewrite(v1alpha1.PushSecretRewrite{Transform: &esv1.ExternalSecretRewriteTransform{Template: `{{ .value | upper | replace "-" "_" }}`}})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(rewrite("my-key")).To(Equal("MY_KEY"))
+
+			_, err = compileRewrite(v1alpha1.PushSecretRewrite{Transform: &esv1.ExternalSecretRewriteTransform{Template: "{{ nosuchfunc .value }}"}})
+			Expect(err).To(MatchError(ContainSubstring(`function "nosuchfunc" not defined`)))
+		})
+
 		It("should bound transform rewrites", func() {
 			rewrite, err := compileRewrite(v1alpha1.PushSecretRewrite{Transform: &esv1.ExternalSecretRewriteTransform{Template: `{{ until 35000000 | join " " }}`}})
 			Expect(err).ToNot(HaveOccurred())

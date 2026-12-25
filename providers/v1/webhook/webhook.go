@@ -21,17 +21,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
-	"github.com/PaesslerAG/jsonpath"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
+	esmeta "github.com/external-secrets/external-secrets/apis/meta/v1"
 	"github.com/external-secrets/external-secrets/providers/v1/webhook/pkg/webhook"
 	"github.com/external-secrets/external-secrets/runtime/esutils"
 )
@@ -43,6 +45,7 @@ const (
 
 // https://github.com/external-secrets/external-secrets/issues/644
 var _ esv1.SecretsClient = &WebHook{}
+var _ esv1.ConcurrentSecretsClient = &WebHook{}
 var _ esv1.Provider = &Provider{}
 
 // Provider satisfies the provider interface.
@@ -52,6 +55,7 @@ type Provider struct{}
 type WebHook struct {
 	wh        webhook.Webhook
 	store     esv1.GenericStore
+	provider  *webhook.Spec
 	storeKind string
 	url       string
 }
@@ -70,24 +74,24 @@ func (p *Provider) Capabilities(_ esv1.GenericStore) esv1.SecretStoreFineCapabil
 
 // NewClient creates a new WebHook client for accessing secrets.
 func (p *Provider) NewClient(ctx context.Context, store esv1.GenericStore, kube client.Client, namespace string) (esv1.SecretsClient, error) {
-	wh := webhook.Webhook{
-		Kube:      kube,
-		Namespace: namespace,
-		StoreKind: store.GetObjectKind().GroupVersionKind().Kind,
-	}
+	storeKind := store.GetObjectKind().GroupVersionKind().Kind
 	whClient := &WebHook{
-		store:     store,
-		wh:        wh,
-		storeKind: store.GetObjectKind().GroupVersionKind().Kind,
-	}
-	whClient.wh.EnforceLabels = true
-	if whClient.storeKind == esv1.ClusterSecretStoreKind {
-		whClient.wh.ClusterScoped = true
+		store: store,
+		wh: webhook.Webhook{
+			Kube:             kube,
+			Namespace:        namespace,
+			StoreKind:        storeKind,
+			EnforceLabels:    true,
+			EnableCoalescing: true,
+			ClusterScoped:    storeKind == esv1.ClusterSecretStoreKind,
+		},
+		storeKind: storeKind,
 	}
 	provider, err := getProvider(store)
 	if err != nil {
 		return nil, err
 	}
+	whClient.provider = provider
 	whClient.url = provider.URL
 
 	whClient.wh.HTTP, err = whClient.wh.GetHTTPClient(ctx, provider)
@@ -102,23 +106,92 @@ func (p *Provider) ValidateStore(_ esv1.GenericStore) (admission.Warnings, error
 	return nil, nil
 }
 
+func (w *WebHook) getProviderSpec() (*webhook.Spec, error) {
+	if w.provider != nil {
+		return w.provider, nil
+	}
+	return getProvider(w.store)
+}
+
 func getProvider(store esv1.GenericStore) (*webhook.Spec, error) {
+	if store == nil {
+		return nil, errors.New("missing store provider webhook")
+	}
 	spc := store.GetSpec()
 	if spc == nil || spc.Provider == nil || spc.Provider.Webhook == nil {
 		return nil, errors.New("missing store provider webhook")
 	}
-	out := webhook.Spec{}
-	d, err := json.Marshal(spc.Provider.Webhook)
-	if err != nil {
-		return nil, err
+	return convertProvider(spc.Provider.Webhook), nil
+}
+
+func convertProvider(in *esv1.WebhookProvider) *webhook.Spec {
+	out := &webhook.Spec{
+		Method: in.Method,
+		URL:    in.URL,
+		Body:   in.Body,
+		Result: webhook.Result{
+			JSONPath: in.Result.JSONPath,
+		},
 	}
-	err = json.Unmarshal(d, &out)
-	return &out, err
+	if len(in.Headers) > 0 {
+		out.Headers = maps.Clone(in.Headers)
+	}
+	if in.Auth != nil {
+		auth := &webhook.AuthorizationProtocol{}
+		if in.Auth.NTLM != nil {
+			auth.NTLM = &webhook.NTLMProtocol{
+				UserName: cloneSecretKeySelector(in.Auth.NTLM.UserName),
+				Password: cloneSecretKeySelector(in.Auth.NTLM.Password),
+			}
+		}
+		out.Auth = auth
+	}
+	if in.Timeout != nil {
+		timeout := *in.Timeout
+		out.Timeout = &timeout
+	}
+	if len(in.Secrets) > 0 {
+		out.Secrets = make([]webhook.Secret, len(in.Secrets))
+		for i, s := range in.Secrets {
+			out.Secrets[i] = webhook.Secret{
+				Name:      s.Name,
+				SecretRef: cloneSecretKeySelector(s.SecretRef),
+			}
+		}
+	}
+	if len(in.CABundle) > 0 {
+		out.CABundle = slices.Clone(in.CABundle)
+	}
+	if in.CAProvider != nil {
+		out.CAProvider = &esv1.CAProvider{
+			Type:      esv1.CAProviderType(in.CAProvider.Type),
+			Name:      in.CAProvider.Name,
+			Key:       in.CAProvider.Key,
+			Namespace: cloneStringPtr(in.CAProvider.Namespace),
+		}
+	}
+	return out
+}
+
+func cloneSecretKeySelector(in esmeta.SecretKeySelector) esmeta.SecretKeySelector {
+	return esmeta.SecretKeySelector{
+		Name:      in.Name,
+		Namespace: cloneStringPtr(in.Namespace),
+		Key:       in.Key,
+	}
+}
+
+func cloneStringPtr(in *string) *string {
+	if in == nil {
+		return nil
+	}
+	v := *in
+	return &v
 }
 
 // DeleteSecret deletes a secret from a remote store.
 func (w *WebHook) DeleteSecret(ctx context.Context, remoteRef esv1.PushSecretRemoteRef) error {
-	provider, err := getProvider(w.store)
+	provider, err := w.getProviderSpec()
 	if err != nil {
 		return fmt.Errorf(errFailedToGetStore, err)
 	}
@@ -181,7 +254,7 @@ func (w *WebHook) DeleteSecret(ctx context.Context, remoteRef esv1.PushSecretRem
 
 // SecretExists checks if a secret exists in the remote store.
 func (w *WebHook) SecretExists(ctx context.Context, remoteRef esv1.PushSecretRemoteRef) (bool, error) {
-	provider, err := getProvider(w.store)
+	provider, err := w.getProviderSpec()
 	if err != nil {
 		return false, fmt.Errorf(errFailedToGetStore, err)
 	}
@@ -206,7 +279,7 @@ func (w *WebHook) PushSecret(ctx context.Context, secret *corev1.Secret, data es
 		return errors.New("remote key must be defined")
 	}
 
-	provider, err := getProvider(w.store)
+	provider, err := w.getProviderSpec()
 	if err != nil {
 		return fmt.Errorf(errFailedToGetStore, err)
 	}
@@ -230,22 +303,38 @@ func (w *WebHook) GetAllSecrets(_ context.Context, _ esv1.ExternalSecretFind) (m
 	return nil, errors.New(errGetAllSecretsNotSupported)
 }
 
+// SupportsConcurrentReads reports that WebHook.GetSecret is safe for concurrent calls,
+// except when NTLM auth is configured (NTLM authenticates per TCP connection).
+func (w *WebHook) SupportsConcurrentReads() bool {
+	provider, err := w.getProviderSpec()
+	if err != nil {
+		return false
+	}
+	if provider.Auth != nil && provider.Auth.NTLM != nil {
+		return false
+	}
+	return true
+}
+
 // GetSecret gets a secret from the remote store.
 func (w *WebHook) GetSecret(ctx context.Context, ref esv1.ExternalSecretDataRemoteRef) ([]byte, error) {
-	provider, err := getProvider(w.store)
+	provider, err := w.getProviderSpec()
 	if err != nil {
 		return nil, fmt.Errorf(errFailedToGetStore, err)
 	}
-	result, err := w.wh.GetWebhookData(ctx, provider, &ref)
+	escapedData, rawData, err := w.wh.PrepareTemplateData(ctx, &ref, provider.Secrets)
 	if err != nil {
 		return nil, err
+	}
+	result, err := w.wh.GetWebhookDataWithTemplateData(ctx, provider, escapedData, rawData)
+	if err != nil {
+		return nil, err
+	}
+	if provider.Result.JSONPath == "" {
+		return result, nil
 	}
 	// Only parse as json if we have a jsonpath set
-	data, err := w.wh.GetTemplateData(ctx, &ref, provider.Secrets, false)
-	if err != nil {
-		return nil, err
-	}
-	resultJSONPath, err := webhook.ExecuteTemplateString(provider.Result.JSONPath, data)
+	resultJSONPath, err := webhook.ExecuteTemplateString(provider.Result.JSONPath, rawData)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +343,7 @@ func (w *WebHook) GetSecret(ctx context.Context, ref esv1.ExternalSecretDataRemo
 		if err := json.Unmarshal(result, &jsondata); err != nil {
 			return nil, fmt.Errorf("failed to parse response json: %w", err)
 		}
-		jsondata, err = jsonpath.Get(resultJSONPath, jsondata)
+		jsondata, err = webhook.GetJSONPath(resultJSONPath, jsondata)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get response path %s: %w", resultJSONPath, err)
 		}
@@ -301,24 +390,28 @@ func extractSecretData(jsondata any) ([]byte, error) {
 
 // GetSecretMap gets a map of secrets from the remote store.
 func (w *WebHook) GetSecretMap(ctx context.Context, ref esv1.ExternalSecretDataRemoteRef) (map[string][]byte, error) {
-	provider, err := getProvider(w.store)
+	provider, err := w.getProviderSpec()
 	if err != nil {
 		return nil, fmt.Errorf(errFailedToGetStore, err)
 	}
-	data, err := w.wh.GetTemplateData(ctx, &ref, provider.Secrets, false)
+	escapedData, rawData, err := w.wh.PrepareTemplateData(ctx, &ref, provider.Secrets)
 	if err != nil {
 		return nil, fmt.Errorf("cannot get template data: %w", err)
 	}
-	resultJSONPath, err := webhook.ExecuteTemplateString(provider.Result.JSONPath, data)
-	if err != nil {
-		return nil, fmt.Errorf("cannot get templated json path: %w", err)
+	spec := *provider
+	if spec.Result.JSONPath != "" {
+		resultJSONPath, err := webhook.ExecuteTemplateString(spec.Result.JSONPath, rawData)
+		if err != nil {
+			return nil, fmt.Errorf("cannot get templated json path: %w", err)
+		}
+		spec.Result.JSONPath = resultJSONPath
 	}
-	provider.Result.JSONPath = resultJSONPath
-	return w.wh.GetSecretMap(ctx, provider, &ref)
+	return w.wh.GetSecretMapWithTemplateData(ctx, &spec, escapedData, rawData)
 }
 
 // Close closes the connection to the webhook provider.
 func (w *WebHook) Close(_ context.Context) error {
+	w.wh.Close()
 	return nil
 }
 

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"sync"
 
 	v1 "k8s.io/api/core/v1"
 	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -50,7 +51,7 @@ func (r *Reconciler) GetProviderSecretData(ctx context.Context, externalSecret *
 	// Clientmanager keeps track of the client instances
 	// that are created during the fetching process and closes clients
 	// if needed.
-	mgr := secretstore.NewManager(r.Client, r.ControllerClass, r.EnableFloodGate)
+	mgr := secretstore.NewManager(r.providerClient(), r.ControllerClass, r.EnableFloodGate)
 	defer func() {
 		_ = mgr.Close(ctx)
 	}()
@@ -60,7 +61,8 @@ func (r *Reconciler) GetProviderSecretData(ctx context.Context, externalSecret *
 	// and if one fails we need to rollback all generated values from this iteration.
 	var genState *statemanager.Manager
 	if r.EnableGeneratorState {
-		genState = statemanager.New(ctx, r.Client, r.Scheme, externalSecret.Namespace, externalSecret)
+		genState = statemanager.New(ctx, r.Client, r.Scheme, externalSecret.Namespace, externalSecret,
+			statemanager.WithOwnerKeyIndex(r.generatorStateIndexEnabled))
 		defer func() {
 			// NoSecretErr does not make sense for the generator state.
 			// A generator is expected to always generate a secret.
@@ -112,18 +114,216 @@ func (r *Reconciler) GetProviderSecretData(ctx context.Context, externalSecret *
 		providerData = esutils.MergeByteMap(providerData, secretMap)
 	}
 
-	for i, secretRef := range externalSecret.Spec.Data {
-		err := r.handleSecretData(ctx, externalSecret, secretRef, providerData, mgr)
-		if errors.Is(err, esv1.NoSecretErr) && externalSecret.Spec.Target.DeletionPolicy != esv1.DeletionPolicyRetain {
-			r.recorder.Eventf(externalSecret, v1.EventTypeNormal, esv1.ReasonMissingProviderSecret, eventMissingProviderSecretKey, i, secretRef.RemoteRef.Key)
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("error processing spec.data[%d] (key: %s), err: %w", i, secretRef.RemoteRef.Key, err)
-		}
+	if err := r.handleAllSecretData(ctx, externalSecret, providerData, mgr); err != nil {
+		return nil, err
 	}
 
 	return providerData, nil
+}
+
+const maxConcurrentSecretFetches = 4
+
+type resolvedStoreKey struct {
+	kind string
+	name string
+}
+
+type dataFetchKey struct {
+	store              resolvedStoreKey
+	key                string
+	metadataPolicy     esv1.ExternalSecretMetadataPolicy
+	property           string
+	version            string
+	conversionStrategy esv1.ExternalSecretConversionStrategy
+}
+
+type fetchedSecretResult struct {
+	data []byte
+	err  error
+}
+
+func resolveDataStoreKey(defaultRef esv1.SecretStoreRef, sourceRef *esv1.StoreSourceRef) resolvedStoreKey {
+	ref := defaultRef
+	if sourceRef != nil {
+		ref = sourceRef.SecretStoreRef
+	}
+	kind := ref.Kind
+	if kind == "" {
+		kind = esv1.SecretStoreKind
+	}
+	return resolvedStoreKey{kind: kind, name: ref.Name}
+}
+
+func makeDataFetchKey(store resolvedStoreKey, remoteRef esv1.ExternalSecretDataRemoteRef) dataFetchKey {
+	return dataFetchKey{
+		store:              store,
+		key:                remoteRef.Key,
+		metadataPolicy:     remoteRef.MetadataPolicy,
+		property:           remoteRef.Property,
+		version:            remoteRef.Version,
+		conversionStrategy: remoteRef.ConversionStrategy,
+	}
+}
+
+func (r *Reconciler) handleAllSecretData(
+	ctx context.Context,
+	externalSecret *esv1.ExternalSecret,
+	providerData map[string][]byte,
+	mgr *secretstore.Manager,
+) error {
+	dataRefs := externalSecret.Spec.Data
+	if len(dataRefs) == 0 {
+		return nil
+	}
+	if len(dataRefs) == 1 {
+		secretRef := dataRefs[0]
+		err := r.handleSecretData(ctx, externalSecret, secretRef, providerData, mgr)
+		if errors.Is(err, esv1.NoSecretErr) && externalSecret.Spec.Target.DeletionPolicy != esv1.DeletionPolicyRetain {
+			r.recorder.Eventf(externalSecret, v1.EventTypeNormal, esv1.ReasonMissingProviderSecret, eventMissingProviderSecretKey, 0, secretRef.RemoteRef.Key)
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("error processing spec.data[%d] (key: %s), err: %w", 0, secretRef.RemoteRef.Key, err)
+		}
+		return nil
+	}
+
+	fetched := make(map[dataFetchKey]fetchedSecretResult, len(dataRefs))
+	consumed := make(map[dataFetchKey]bool, len(dataRefs))
+
+	for batchStart := 0; batchStart < len(dataRefs); {
+		storeKey := resolveDataStoreKey(externalSecret.Spec.SecretStoreRef, dataRefs[batchStart].SourceRef)
+		batchEnd := batchStart + 1
+		for batchEnd < len(dataRefs) && resolveDataStoreKey(externalSecret.Spec.SecretStoreRef, dataRefs[batchEnd].SourceRef) == storeKey {
+			batchEnd++
+		}
+
+		type pendingItem struct {
+			key       dataFetchKey
+			remoteRef esv1.ExternalSecretDataRemoteRef
+		}
+		var pending []pendingItem
+		firstPendingIdx := -1
+		seenPending := make(map[dataFetchKey]struct{}, batchEnd-batchStart)
+		for i := batchStart; i < batchEnd; i++ {
+			fk := makeDataFetchKey(storeKey, dataRefs[i].RemoteRef)
+			if _, ok := fetched[fk]; ok {
+				continue
+			}
+			if _, ok := seenPending[fk]; ok {
+				continue
+			}
+			if firstPendingIdx == -1 {
+				firstPendingIdx = i
+			}
+			seenPending[fk] = struct{}{}
+			pending = append(pending, pendingItem{
+				key:       fk,
+				remoteRef: dataRefs[i].RemoteRef,
+			})
+		}
+
+		var secretClient esv1.SecretsClient
+		if len(pending) > 0 {
+			var err error
+			secretClient, err = mgr.Get(ctx, externalSecret.Spec.SecretStoreRef, externalSecret.Namespace, toStoreGenSourceRef(dataRefs[firstPendingIdx].SourceRef))
+			if err != nil {
+				if errors.Is(err, esv1.NoSecretErr) && externalSecret.Spec.Target.DeletionPolicy != esv1.DeletionPolicyRetain {
+					for _, item := range pending {
+						fetched[item.key] = fetchedSecretResult{err: err}
+					}
+				} else {
+					return fmt.Errorf("error processing spec.data[%d] (key: %s), err: %w", firstPendingIdx, dataRefs[firstPendingIdx].RemoteRef.Key, err)
+				}
+			}
+
+			batchSourceRef := toStoreGenSourceRef(dataRefs[firstPendingIdx].SourceRef)
+			concurrentClient, ok := secretClient.(esv1.ConcurrentSecretsClient)
+			if err == nil && ok && concurrentClient.SupportsConcurrentReads() && len(pending) > 1 {
+				results := make([]fetchedSecretResult, len(pending))
+				workers := min(len(pending), maxConcurrentSecretFetches)
+				sem := make(chan struct{}, workers)
+				var wg sync.WaitGroup
+				for slot, item := range pending {
+					sem <- struct{}{}
+					wg.Add(1)
+					go func(idx int, ref esv1.ExternalSecretDataRemoteRef) {
+						callCtx, span := startProviderSpan(ctx, providerOpGetSecret, externalSecret.Spec.SecretStoreRef, batchSourceRef, ref.Key)
+						var data []byte
+						var fetchErr error
+						defer func() {
+							if rec := recover(); rec != nil {
+								fetchErr = fmt.Errorf("panic fetching secret %s: %v", ref.Key, rec)
+								results[idx] = fetchedSecretResult{err: fetchErr}
+							}
+							tracing.End(span, fetchErr)
+							<-sem
+							wg.Done()
+						}()
+						data, fetchErr = secretClient.GetSecret(callCtx, ref)
+						results[idx] = fetchedSecretResult{data: data, err: fetchErr}
+					}(slot, item.remoteRef)
+				}
+				wg.Wait()
+				for slot, item := range pending {
+					fetched[item.key] = results[slot]
+				}
+			}
+		}
+
+		for i := batchStart; i < batchEnd; i++ {
+			secretRef := dataRefs[i]
+			fk := makeDataFetchKey(storeKey, secretRef.RemoteRef)
+			res, ok := fetched[fk]
+			if !ok {
+				callCtx, span := startProviderSpan(ctx, providerOpGetSecret, externalSecret.Spec.SecretStoreRef, toStoreGenSourceRef(secretRef.SourceRef), secretRef.RemoteRef.Key)
+				data, fetchErr := secretClient.GetSecret(callCtx, secretRef.RemoteRef)
+				tracing.End(span, fetchErr)
+				res = fetchedSecretResult{data: data, err: fetchErr}
+				fetched[fk] = res
+			}
+			if err := r.applyFetchedSecretData(externalSecret, i, secretRef, res, consumed[fk], providerData); err != nil {
+				return err
+			}
+			consumed[fk] = true
+		}
+
+		batchStart = batchEnd
+	}
+
+	return nil
+}
+
+func (r *Reconciler) applyFetchedSecretData(
+	externalSecret *esv1.ExternalSecret,
+	index int,
+	secretRef esv1.ExternalSecretData,
+	res fetchedSecretResult,
+	alreadyConsumed bool,
+	providerData map[string][]byte,
+) error {
+	if res.err != nil {
+		if errors.Is(res.err, esv1.NoSecretErr) && externalSecret.Spec.Target.DeletionPolicy != esv1.DeletionPolicyRetain {
+			r.recorder.Eventf(externalSecret, v1.EventTypeNormal, esv1.ReasonMissingProviderSecret, eventMissingProviderSecretKey, index, secretRef.RemoteRef.Key)
+			return nil
+		}
+		return fmt.Errorf("error processing spec.data[%d] (key: %s), err: %w", index, secretRef.RemoteRef.Key, res.err)
+	}
+
+	raw := res.data
+	if alreadyConsumed {
+		raw = slices.Clone(raw)
+	}
+	secretData, err := decoding.Decode(secretRef.RemoteRef.DecodingStrategy, raw)
+	if err != nil {
+		return fmt.Errorf("error processing spec.data[%d] (key: %s), err: %w", index, secretRef.RemoteRef.Key, fmt.Errorf(errDecode, secretRef.RemoteRef.DecodingStrategy, err))
+	}
+	if err := validateFetchedSecretValue(secretRef.RemoteRef.NullBytePolicy, secretRef.SecretKey, secretData); err != nil {
+		return fmt.Errorf("error processing spec.data[%d] (key: %s), err: %w", index, secretRef.RemoteRef.Key, err)
+	}
+
+	providerData[secretRef.SecretKey] = secretData
+	return nil
 }
 
 func (r *Reconciler) handleSecretData(ctx context.Context, externalSecret *esv1.ExternalSecret, secretRef esv1.ExternalSecretData, providerData map[string][]byte, cmgr *secretstore.Manager) error {
@@ -189,7 +389,7 @@ func (r *Reconciler) handleGenerateSecrets(
 			return nil, fmt.Errorf("unable to get latest state: %w", err)
 		}
 	}
-	callCtx, span := startGeneratorSpan(ctx, remoteRef.SourceRef.GeneratorRef)
+	callCtx, span := startGeneratorSpan(esutils.WithoutRequestFreshness(ctx), remoteRef.SourceRef.GeneratorRef)
 	secretMap, newState, err := impl.Generate(callCtx, generatorResource, r.Client, namespace)
 	tracing.End(span, err)
 	if err != nil {

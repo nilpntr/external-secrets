@@ -36,6 +36,8 @@ import (
 )
 
 // BuildManagedSecretClient creates a new client that only sees secrets with the "managed" label.
+// The secrets it returns only have the managedFields entries written by an ExternalSecret:
+// clear managedFields before an Update, see ManagedSecretCacheTransform.
 func BuildManagedSecretClient(mgr ctrl.Manager, namespace string) (client.Client, error) {
 	// secrets we manage will have the `reconcile.external-secrets.io/managed=true` label
 	managedLabelReq, _ := labels.NewRequirement(esv1.LabelManaged, selection.Equals, []string{esv1.LabelManagedValue})
@@ -49,7 +51,8 @@ func BuildManagedSecretClient(mgr ctrl.Manager, namespace string) (client.Client
 		Mapper:     mgr.GetRESTMapper(),
 		ByObject: map[client.Object]cache.ByObject{
 			&corev1.Secret{}: {
-				Label: managedLabelSelector,
+				Label:     managedLabelSelector,
+				Transform: ManagedSecretCacheTransform,
 			},
 		},
 		// this requires us to explicitly start an informer for each object type
@@ -103,14 +106,19 @@ func BuildManagedSecretClient(mgr ctrl.Manager, namespace string) (client.Client
 func BuildControllerOptions(concurrent int) controller.Options {
 	return controller.Options{
 		MaxConcurrentReconciles: concurrent,
-		RateLimiter:             BuildRateLimiter(),
+		RateLimiter:             BuildRateLimiterForConcurrency(concurrent),
 		UsePriorityQueue:        new(false),
 	}
 }
 
-// BuildRateLimiter creates a new rate limiter for our controllers.
-// NOTE: we dont use `DefaultTypedControllerRateLimiter` because it retries very aggressively, starting at 5ms!
+// BuildRateLimiter creates a new rate limiter for a controller with a single worker.
 func BuildRateLimiter() workqueue.TypedRateLimiter[reconcile.Request] {
+	return BuildRateLimiterForConcurrency(1)
+}
+
+// BuildRateLimiterForConcurrency creates a new rate limiter for a controller with the given number of workers.
+// NOTE: we dont use `DefaultTypedControllerRateLimiter` because it retries very aggressively, starting at 5ms!
+func BuildRateLimiterForConcurrency(concurrent int) workqueue.TypedRateLimiter[reconcile.Request] {
 	// exponential backoff rate limiter
 	//  - this handles per-item rate limiting for ~failures~
 	//  - it uses an exponential backoff strategy were: delay = baseDelay * 2^failures
@@ -123,8 +131,10 @@ func BuildRateLimiter() workqueue.TypedRateLimiter[reconcile.Request] {
 	//  - this handles overall rate limiting, ignoring individual items and only considering the overall rate
 	//  - it implements a "token bucket" of size totalMaxBurst that is initially full,
 	//    and which is refilled at rate totalEventsPerSecond tokens per second.
-	totalEventsPerSecond := 10
-	totalMaxBurst := 100
+	//  - every reservation past the burst queues behind all earlier ones, so a rate far below what the
+	//    workers can process turns a mass retry into hours of delay. We scale it with the workers.
+	totalEventsPerSecond := max(100, concurrent*25)
+	totalMaxBurst := max(500, concurrent*50)
 	totalRateLimiter := &workqueue.TypedBucketRateLimiter[reconcile.Request]{
 		Limiter: rate.NewLimiter(rate.Limit(totalEventsPerSecond), totalMaxBurst),
 	}

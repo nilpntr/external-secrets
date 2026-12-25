@@ -22,12 +22,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"time"
 
 	"github.com/go-logr/logr"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -39,7 +41,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
@@ -113,8 +117,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 
-	p := client.MergeFrom(clusterExternalSecret.DeepCopy())
-	defer r.deferPatch(ctx, log, &clusterExternalSecret, p)
+	oldCES := clusterExternalSecret.DeepCopy()
+	p := client.MergeFrom(oldCES)
+	defer r.deferPatch(ctx, log, &clusterExternalSecret, oldCES.Status, p)
 
 	return r.reconcile(ctx, log, &clusterExternalSecret)
 }
@@ -174,15 +179,24 @@ func (r *Reconciler) reconcile(ctx context.Context, log logr.Logger, clusterExte
 		return ctrl.Result{}, fmt.Errorf("could not delete outdated ExternalSecrets: %w", cleanupErr)
 	}
 
-	// Check if any failures are due to conflicts - if so, requeue immediately
+	// Check if any failures are due to conflicts or transient API errors - if so, requeue with backoff
 	for _, err := range failedNamespaces {
-		if apierrors.IsConflict(err) {
-			log.V(1).Info("conflict detected, requeuing immediately")
-			return ctrl.Result{}, fmt.Errorf("conflict detected, will retry: %w", err)
+		if isRetryableNamespaceError(err) {
+			log.V(1).Info("retryable namespace error detected, requeuing", "error", err)
+			return ctrl.Result{}, fmt.Errorf("retryable error detected, will retry: %w", err)
 		}
 	}
 
 	return ctrl.Result{RequeueAfter: refreshInt}, nil
+}
+
+func isRetryableNamespaceError(err error) bool {
+	return apierrors.IsConflict(err) ||
+		apierrors.IsServerTimeout(err) ||
+		apierrors.IsTimeout(err) ||
+		apierrors.IsTooManyRequests(err) ||
+		apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsInternalError(err)
 }
 
 func (r *Reconciler) gatherProvisionedNamespaces(
@@ -282,7 +296,10 @@ func (r *Reconciler) createOrUpdateExternalSecret(
 	return nil
 }
 
-func (r *Reconciler) deferPatch(ctx context.Context, log logr.Logger, clusterExternalSecret *esv1.ClusterExternalSecret, p client.Patch) {
+func (r *Reconciler) deferPatch(ctx context.Context, log logr.Logger, clusterExternalSecret *esv1.ClusterExternalSecret, oldStatus esv1.ClusterExternalSecretStatus, p client.Patch) {
+	if equality.Semantic.DeepEqual(oldStatus, clusterExternalSecret.Status) {
+		return
+	}
 	if err := r.Status().Patch(ctx, clusterExternalSecret, p); err != nil {
 		log.Error(err, errPatchStatus)
 	}
@@ -360,14 +377,65 @@ func (r *Reconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, opt
 
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(opts).
-		For(&esv1.ClusterExternalSecret{}).
-		Owns(&esv1.ExternalSecret{}).
+		For(&esv1.ClusterExternalSecret{}, builder.WithPredicates(clusterExternalSecretPredicate())).
+		Owns(&esv1.ExternalSecret{}, builder.WithPredicates(ownedExternalSecretPredicate())).
 		Watches(
 			&v1.Namespace{},
 			handler.EnqueueRequestsFromMapFunc(r.findObjectsForNamespace),
 			builder.WithPredicates(esutils.NamespacePredicate()),
 		).
 		Complete(r)
+}
+
+func clusterExternalSecretPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool {
+			return true
+		},
+		DeleteFunc: func(event.DeleteEvent) bool {
+			return true
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return shouldReconcileCESUpdate(e.ObjectOld, e.ObjectNew)
+		},
+	}
+}
+
+func shouldReconcileCESUpdate(oldObj, newObj client.Object) bool {
+	if oldObj == nil || newObj == nil {
+		return true
+	}
+	if oldObj.GetGeneration() != newObj.GetGeneration() {
+		return true
+	}
+	if !maps.Equal(oldObj.GetLabels(), newObj.GetLabels()) {
+		return true
+	}
+	if !maps.Equal(oldObj.GetAnnotations(), newObj.GetAnnotations()) {
+		return true
+	}
+	return (oldObj.GetDeletionTimestamp() != nil) != (newObj.GetDeletionTimestamp() != nil)
+}
+
+func ownedExternalSecretPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return !e.IsInInitialList
+		},
+		DeleteFunc: func(event.DeleteEvent) bool {
+			return true
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return shouldReconcileOwnedESUpdate(e.ObjectOld, e.ObjectNew)
+		},
+	}
+}
+
+func shouldReconcileOwnedESUpdate(oldObj, newObj client.Object) bool {
+	if shouldReconcileCESUpdate(oldObj, newObj) {
+		return true
+	}
+	return !equality.Semantic.DeepEqual(oldObj.GetOwnerReferences(), newObj.GetOwnerReferences())
 }
 
 func (r *Reconciler) findObjectsForNamespace(ctx context.Context, namespace client.Object) []reconcile.Request {

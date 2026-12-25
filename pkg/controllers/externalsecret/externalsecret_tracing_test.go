@@ -31,10 +31,12 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
@@ -132,7 +134,10 @@ func TestReconcileTracing(t *testing.T) {
 					RefreshInterval: &metav1.Duration{Duration: time.Hour},
 					RefreshPolicy:   esv1.RefreshPolicyPeriodic,
 					SecretStoreRef:  esv1.SecretStoreRef{Name: "acme-store"},
-					Data:            []esv1.ExternalSecretData{{SecretKey: "a", RemoteRef: ref}, {SecretKey: "b", RemoteRef: ref}},
+					Data: []esv1.ExternalSecretData{
+						{SecretKey: "a", RemoteRef: esv1.ExternalSecretDataRemoteRef{Key: ref.Key, Property: "a"}},
+						{SecretKey: "b", RemoteRef: esv1.ExternalSecretDataRemoteRef{Key: ref.Key, Property: "b"}},
+					},
 					Target: esv1.ExternalSecretTarget{
 						Name: "acme-target", CreationPolicy: esv1.CreatePolicyOwner, Manifest: tt.manifest, Template: tt.template,
 					},
@@ -207,4 +212,116 @@ func TestReconcileTracing(t *testing.T) {
 			assert.NotContains(t, dump, "acme")
 		})
 	}
+}
+
+func TestReconcileTracingNoOpSnapshotAndParallelFetch(t *testing.T) {
+	require.NoError(t, esv1.AddToScheme(scheme.Scheme))
+
+	origProv, ok := esv1.GetProviderByName("aws")
+	require.True(t, ok)
+	esv1.ForceRegister(&mockProvider{
+		newClient: func() esv1.SecretsClient {
+			return &concurrentMockSecretsClient{
+				mockSecretsClient: mockSecretsClient{
+					fn: func(_ context.Context, ref esv1.ExternalSecretDataRemoteRef) ([]byte, error) {
+						return []byte("val-" + ref.Key), nil
+					},
+				},
+			}
+		},
+	}, &esv1.SecretStoreProvider{AWS: &esv1.AWSProvider{}}, esv1.MaintenanceStatusMaintained)
+	t.Cleanup(func() {
+		esv1.ForceRegister(origProv, &esv1.SecretStoreProvider{AWS: &esv1.AWSProvider{}}, esv1.MaintenanceStatusMaintained)
+	})
+
+	es := &esv1.ExternalSecret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "es-noop", Namespace: "ns-noop", UID: "es-noop-uid", Generation: 1,
+		},
+		Spec: esv1.ExternalSecretSpec{
+			RefreshInterval: &metav1.Duration{Duration: time.Millisecond},
+			RefreshPolicy:   esv1.RefreshPolicyPeriodic,
+			SecretStoreRef:  esv1.SecretStoreRef{Name: "wh-store"},
+			Data: []esv1.ExternalSecretData{
+				{SecretKey: "k1", RemoteRef: esv1.ExternalSecretDataRemoteRef{Key: "remote-1"}},
+				{SecretKey: "k2", RemoteRef: esv1.ExternalSecretDataRemoteRef{Key: "remote-2"}},
+			},
+			Target: esv1.ExternalSecretTarget{
+				Name: "target-noop", CreationPolicy: esv1.CreatePolicyOwner,
+			},
+		},
+	}
+	store := &esv1.SecretStore{
+		ObjectMeta: metav1.ObjectMeta{Name: "wh-store", Namespace: "ns-noop"},
+		Spec: esv1.SecretStoreSpec{
+			Provider: &esv1.SecretStoreProvider{AWS: &esv1.AWSProvider{Service: esv1.AWSServiceSecretsManager}},
+		},
+	}
+
+	exporter := tracetest.NewInMemoryExporter()
+	shutdown, err := tracing.InitWithExporter(tracing.Config{Enabled: true, SampleRatio: 1}, exporter)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, shutdown(context.Background())) }()
+
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(es, store).
+		WithStatusSubresource(&esv1.ExternalSecret{}).Build()
+	r := &Reconciler{
+		Client: kube, SecretClient: kube, Scheme: scheme.Scheme,
+		Log: logr.Discard(), recorder: record.NewFakeRecorder(100),
+		informerManager: noopInformerManager{}, RequeueInterval: time.Hour,
+	}
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(es)}
+	// 1st reconcile: creates secret (parallel fetch runs here).
+	_, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	// fakeclient does not assign UIDs on Create; assign one so subsequent reconciles take the update path.
+	sec := &v1.Secret{}
+	require.NoError(t, kube.Get(context.Background(), client.ObjectKey{Namespace: "ns-noop", Name: "target-noop"}, sec))
+	sec.UID = "sec-noop-uid"
+	require.NoError(t, kube.Update(context.Background(), sec))
+	require.NotEmpty(t, sec.ResourceVersion)
+	time.Sleep(5 * time.Millisecond)
+
+	// 2nd reconcile: hits updateSecret no-op and populates noOpSnapshots.
+	_, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	time.Sleep(5 * time.Millisecond)
+
+	// 3rd reconcile: hits noOpSnapshots fast path; still emits write_secret(noop) and parallel provider.get_secret spans.
+	require.NoError(t, otel.GetTracerProvider().(*sdktrace.TracerProvider).ForceFlush(context.Background()))
+	exporter.Reset()
+	_, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	require.NoError(t, otel.GetTracerProvider().(*sdktrace.TracerProvider).ForceFlush(context.Background()))
+	spans := exporter.GetSpans()
+
+	names := map[string]string{}
+	for i := range spans {
+		names[spans[i].SpanContext.SpanID().String()] = spans[i].Name
+	}
+
+	var writeOps []string
+	var providerSpanParents []string
+	hasApplyTemplate := false
+	for i := range spans {
+		switch spans[i].Name {
+		case spanWriteSecret:
+			for _, kv := range spans[i].Attributes {
+				if kv.Key == tracing.AttrWriteOp {
+					writeOps = append(writeOps, kv.Value.AsString())
+				}
+			}
+		case "provider.get_secret":
+			providerSpanParents = append(providerSpanParents, names[spans[i].Parent.SpanID().String()])
+		case spanApplyTemplate:
+			hasApplyTemplate = true
+		}
+	}
+
+	assert.Equal(t, []string{writeOpNoop}, writeOps, "noOpSnapshots fast path must emit write_secret with noop op")
+	assert.False(t, hasApplyTemplate, "noOpSnapshots fast path should skip template rendering")
+	assert.Equal(t, []string{spanGetProviderData, spanGetProviderData}, providerSpanParents, "parallel fetch must emit provider.get_secret spans under get_provider_data")
 }

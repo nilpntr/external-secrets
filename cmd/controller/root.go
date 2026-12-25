@@ -97,6 +97,8 @@ var (
 	enableGeneratorState                  bool
 	enableExtendedMetricLabels            bool
 	storeRequeueInterval                  time.Duration
+	statusRefreshFlushInterval            time.Duration
+	providerCoalesceTTL                   time.Duration
 	serviceName, serviceNamespace         string
 	secretName, secretNamespace           string
 	crdNames                              []string
@@ -115,7 +117,16 @@ const (
 	errCreateController = "unable to create controller"
 
 	tracingShutdownTimeout = 5 * time.Second
+
+	// maxLowVolumeConcurrency limits the workers of the controllers for resources that a cluster only
+	// has few of. --concurrent is sized for the ExternalSecrets and PushSecrets.
+	maxLowVolumeConcurrency = 4
 )
+
+// lowVolumeConcurrency returns the number of workers of a controller that has little to do.
+func lowVolumeConcurrency(concurrent int) int {
+	return max(1, min(concurrent, maxLowVolumeConcurrency))
+}
 
 func init() {
 	// kubernetes schemes
@@ -169,12 +180,14 @@ var rootCmd = &cobra.Command{
 					DisableFor: clientCacheDisableFor,
 				},
 			},
-			LeaderElection:   enableLeaderElection,
-			LeaderElectionID: leaderElectionID,
-			LeaseDuration:    &leaderElectionLeaseDuration,
-			RenewDeadline:    &leaderElectionRenewDeadline,
-			RetryPeriod:      &leaderElectionRetryPeriod,
+			LeaderElection:                enableLeaderElection,
+			LeaderElectionID:              leaderElectionID,
+			LeaderElectionReleaseOnCancel: true,
+			LeaseDuration:                 &leaderElectionLeaseDuration,
+			RenewDeadline:                 &leaderElectionRenewDeadline,
+			RetryPeriod:                   &leaderElectionRetryPeriod,
 		}
+		mgrOpts.Cache.DefaultTransform = ctrlcommon.DefaultCacheTransform
 		if namespace != "" {
 			mgrOpts.Cache.DefaultNamespaces = map[string]cache.Config{
 				namespace: {},
@@ -197,6 +210,18 @@ var rootCmd = &cobra.Command{
 				setupLog.Error(err, "unable to create managed secret client")
 				os.Exit(1)
 			}
+		}
+
+		// When full Secret caching is disabled, wrap provider/store Secret reads with a
+		// bounded LRU cache validated against the manager's PartialObjectMetadata informer
+		// (started by WatchesMetadata(&v1.Secret{}) in the ExternalSecret controller).
+		providerClient := mgr.GetClient()
+		if !enableSecretsCache {
+			providerClient = ctrlcommon.NewSecretReadCacheClientWithMetadataReader(
+				mgr.GetClient(),
+				mgr.GetCache(),
+				ctrlcommon.DefaultSecretReadCacheMaxEntries,
+			)
 		}
 
 		if enableSecretStoreReconciler {
@@ -223,23 +248,28 @@ var rootCmd = &cobra.Command{
 				ControllerClass:   controllerClass,
 				RequeueInterval:   storeRequeueInterval,
 				PushSecretEnabled: enablePushSecretReconciler,
-			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
+			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(lowVolumeConcurrency(concurrent))); err != nil {
 				setupLog.Error(err, errCreateController, "controller", "ClusterSecretStore")
 				os.Exit(1)
 			}
+		}
+		genStateWorkers := 1
+		if enableGeneratorState {
+			genStateWorkers = lowVolumeConcurrency(concurrent)
 		}
 		if err = (&generatorstate.Reconciler{
 			Client:     mgr.GetClient(),
 			Log:        ctrl.Log.WithName("controllers").WithName("GeneratorState"),
 			Scheme:     mgr.GetScheme(),
 			RestConfig: mgr.GetConfig(),
-		}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
+		}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(genStateWorkers)); err != nil {
 			setupLog.Error(err, errCreateController, "controller", "GeneratorState")
 			os.Exit(1)
 		}
 		if err = (&externalsecret.Reconciler{
 			Client:                             mgr.GetClient(),
 			SecretClient:                       secretClient,
+			ProviderClient:                     providerClient,
 			EnableSecretAPIReadOnCacheMismatch: enableSecretAPIReadOnCacheMismatch,
 			Log:                                ctrl.Log.WithName("controllers").WithName("ExternalSecret"),
 			Scheme:                             mgr.GetScheme(),
@@ -250,6 +280,8 @@ var rootCmd = &cobra.Command{
 			EnableFloodGate:                    enableFloodGate,
 			EnableGeneratorState:               enableGeneratorState,
 			AllowGenericTargets:                allowGenericTargets,
+			StatusRefreshFlushInterval:         statusRefreshFlushInterval,
+			ProviderCoalesceTTL:                providerCoalesceTTL,
 		}).SetupWithManager(cmd.Context(), mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
 			setupLog.Error(err, errCreateController, "controller", "ExternalSecret")
 			os.Exit(1)
@@ -258,12 +290,16 @@ var rootCmd = &cobra.Command{
 			psmetrics.SetUpMetrics()
 			if err = (&pushsecret.Reconciler{
 				Client:                    mgr.GetClient(),
+				ProviderClient:            providerClient,
 				Log:                       ctrl.Log.WithName("controllers").WithName("PushSecret"),
 				Scheme:                    mgr.GetScheme(),
 				ControllerClass:           controllerClass,
 				ClusterSecretStoreEnabled: enableClusterStoreReconciler,
 				RestConfig:                mgr.GetConfig(),
 				RequeueInterval:           time.Hour,
+				EnableGeneratorState:      enableGeneratorState,
+				// the ExternalSecret controller registers the index
+				GeneratorStateIndexed: enableGeneratorState,
 			}).SetupWithManager(cmd.Context(), mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
 				setupLog.Error(err, errCreateController, "controller", "PushSecret")
 				os.Exit(1)
@@ -277,7 +313,7 @@ var rootCmd = &cobra.Command{
 				Log:             ctrl.Log.WithName("controllers").WithName("ClusterExternalSecret"),
 				Scheme:          mgr.GetScheme(),
 				RequeueInterval: time.Hour,
-			}).SetupWithManager(cmd.Context(), mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
+			}).SetupWithManager(cmd.Context(), mgr, ctrlcommon.BuildControllerOptions(lowVolumeConcurrency(concurrent))); err != nil {
 				setupLog.Error(err, errCreateController, "controller", "ClusterExternalSecret")
 				os.Exit(1)
 			}
@@ -288,7 +324,7 @@ var rootCmd = &cobra.Command{
 			if err = (&clusterexternalsecret.LegacyNamespaceFinalizerReconciler{
 				Client: mgr.GetClient(),
 				Log:    ctrl.Log.WithName("controllers").WithName("LegacyNamespaceFinalizer"),
-			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
+			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(lowVolumeConcurrency(concurrent))); err != nil {
 				setupLog.Error(err, errCreateController, "controller", "LegacyNamespaceFinalizer")
 				os.Exit(1)
 			}
@@ -303,7 +339,7 @@ var rootCmd = &cobra.Command{
 				Scheme:          mgr.GetScheme(),
 				RequeueInterval: time.Hour,
 				Recorder:        mgr.GetEventRecorderFor("external-secrets-controller"),
-			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(concurrent)); err != nil {
+			}).SetupWithManager(mgr, ctrlcommon.BuildControllerOptions(lowVolumeConcurrency(concurrent))); err != nil {
 				setupLog.Error(err, errCreateController, "controller", "ClusterPushSecret")
 				os.Exit(1)
 			}
@@ -396,6 +432,10 @@ func init() {
 		"Enable a direct API read when the partial Secret cache and managed Secret cache disagree. Disable to rely on cache retry only.",
 	)
 	rootCmd.Flags().DurationVar(&storeRequeueInterval, "store-requeue-interval", time.Minute*5, "Default Time duration between reconciling (Cluster)SecretStores")
+	rootCmd.Flags().DurationVar(&statusRefreshFlushInterval, "status-refresh-flush-interval", 0,
+		"How old status.refreshTime of an ExternalSecret may get before a refresh that changed nothing else writes it again. 0 writes it on every refresh.")
+	rootCmd.Flags().DurationVar(&providerCoalesceTTL, "provider-coalesce-ttl", 0,
+		"Maximum age of a coalesced provider read response shared across ExternalSecrets. 0 disables coalescing.")
 	rootCmd.Flags().BoolVar(&enableFloodGate, "enable-flood-gate", true, "Enable flood gate. External secret will be reconciled only if the ClusterStore or Store have an healthy or unknown state.")
 	rootCmd.Flags().BoolVar(&enableGeneratorState, "enable-generator-state", true, "Whether the Controller should manage GeneratorState")
 	rootCmd.Flags().BoolVar(&enableExtendedMetricLabels, "enable-extended-metric-labels", false, "Enable recommended kubernetes annotations as labels in metrics.")

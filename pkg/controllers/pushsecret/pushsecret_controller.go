@@ -30,6 +30,7 @@ import (
 
 	"github.com/go-logr/logr"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -81,6 +82,7 @@ const (
 // specified secret stores according to the defined policies and templates.
 type Reconciler struct {
 	client.Client
+	ProviderClient            client.Client
 	Log                       logr.Logger
 	Scheme                    *runtime.Scheme
 	recorder                  record.EventRecorder
@@ -88,6 +90,11 @@ type Reconciler struct {
 	RequeueInterval           time.Duration
 	ControllerClass           string
 	ClusterSecretStoreEnabled bool
+	// EnableGeneratorState stores the state of generators in GeneratorStates. The GeneratorState
+	// controller must run then, as it is what cleans them up.
+	EnableGeneratorState bool
+	// GeneratorStateIndexed must only be set if statemanager.IndexOwnerKey was called for the cache of Client.
+	GeneratorStateIndexed bool
 }
 
 // storeInfo holds the identifying attributes of a secret store for per-store processing.
@@ -192,7 +199,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 	defer func() { pushSecretReconcileDuration.With(resourceLabels).Set(float64(time.Since(start))) }()
 
 	var ps esapi.PushSecret
-	mgr := secretstore.NewManager(r.Client, r.ControllerClass, false)
+	mgr := secretstore.NewManager(r.providerClient(), r.ControllerClass, false)
 	defer func() {
 		_ = mgr.Close(ctx)
 	}()
@@ -221,8 +228,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ct
 		refreshInt = ps.Spec.RefreshInterval.Duration
 	}
 
-	p := client.MergeFrom(ps.DeepCopy())
+	oldPS := ps.DeepCopy()
+	p := client.MergeFrom(oldPS)
 	defer func() {
+		if equality.Semantic.DeepEqual(oldPS.Status, ps.Status) {
+			return
+		}
 		patchCtx, patchSpan := tracing.Start(ctx, "pushsecret.update_status")
 		err := r.Client.Status().Patch(patchCtx, &ps, p)
 		tracing.End(patchSpan, client.IgnoreNotFound(err))
@@ -400,6 +411,13 @@ func (r *Reconciler) shouldSkipClusterSecretStore(ps *esapi.PushSecret) bool {
 		}
 	}
 	return false
+}
+
+func (r *Reconciler) providerClient() client.Client {
+	if r.ProviderClient != nil {
+		return r.ProviderClient
+	}
+	return r.Client
 }
 
 // handleSourceSecretDeleted cleans up provider secrets when source Secret is unavailable.
@@ -682,19 +700,23 @@ const defaultGeneratorStateKey = "__pushsecret"
 
 func (r *Reconciler) resolveSecrets(ctx context.Context, ps *esapi.PushSecret) ([]v1.Secret, error) {
 	var err error
-	generatorState := statemanager.New(ctx, r.Client, r.Scheme, ps.Namespace, ps)
-	defer func() {
-		if err != nil {
-			if err := generatorState.Rollback(); err != nil {
-				r.Log.Error(err, "error rolling back generator state")
-			}
+	var generatorState *statemanager.Manager
+	if r.EnableGeneratorState {
+		generatorState = statemanager.New(ctx, r.Client, r.Scheme, ps.Namespace, ps,
+			statemanager.WithOwnerKeyIndex(r.GeneratorStateIndexed))
+		defer func() {
+			if err != nil {
+				if err := generatorState.Rollback(); err != nil {
+					r.Log.Error(err, "error rolling back generator state")
+				}
 
-			return
-		}
-		if err := generatorState.Commit(); err != nil {
-			r.Log.Error(err, "error committing generator state")
-		}
-	}()
+				return
+			}
+			if err := generatorState.Commit(); err != nil {
+				r.Log.Error(err, "error committing generator state")
+			}
+		}()
+	}
 
 	switch {
 	case ps.Spec.Selector.Secret != nil && ps.Spec.Selector.Secret.Name != "":
@@ -703,7 +725,9 @@ func (r *Reconciler) resolveSecrets(ctx context.Context, ps *esapi.PushSecret) (
 		if err := r.Client.Get(ctx, secretName, secret); err != nil {
 			return nil, err
 		}
-		generatorState.EnqueueFlagLatestStateForGC(defaultGeneratorStateKey)
+		if generatorState != nil {
+			generatorState.EnqueueFlagLatestStateForGC(defaultGeneratorStateKey)
+		}
 
 		return []v1.Secret{*secret}, nil
 	case ps.Spec.Selector.GeneratorRef != nil:
@@ -1267,7 +1291,7 @@ func compileRewrite(op esapi.PushSecretRewrite) (func(string) (string, error), e
 			return esutils.ReplaceKeyBounded(re, key, target, &budget)
 		}, nil
 	case op.Transform != nil:
-		tmpl, err := template.New("t").Funcs(estemplate.FuncMap()).Parse(op.Transform.Template)
+		tmpl, err := template.New("t").Funcs(estemplate.FuncsFor(op.Transform.Template)).Parse(op.Transform.Template)
 		if err != nil {
 			return nil, fmt.Errorf("invalid template: %w", err)
 		}

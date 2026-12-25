@@ -23,6 +23,7 @@ import (
 	"crypto/sha3"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -246,7 +247,7 @@ func ReplaceKeyBounded(re *regexp.Regexp, key, target string, budget *int) (stri
 func RewriteTransform(operation esv1.ExternalSecretRewriteTransform, in map[string][]byte) (map[string][]byte, error) {
 	out := make(map[string][]byte)
 
-	tmpl, err := template.New("transform").Funcs(estemplate.FuncMap()).Parse(operation.Template)
+	tmpl, err := template.New("transform").Funcs(estemplate.FuncsFor(operation.Template)).Parse(operation.Template)
 	if err != nil {
 		return nil, fmt.Errorf("transform failed with failed to parse template: %w", err)
 	}
@@ -459,9 +460,65 @@ func IsNil(i any) bool {
 }
 
 // ObjectHash calculates sha3 sum of the data contained in the secret.
+// The hashed text is the object's "%+v" rendering. Hashes are stored on live objects,
+// so that text must never change.
 func ObjectHash(object any) string {
-	textualVersion := fmt.Sprintf("%+v", object)
-	return fmt.Sprintf("%x", sha3.Sum224([]byte(textualVersion)))
+	h := sha3.New224()
+	if m, ok := object.(map[string][]byte); ok {
+		hashByteMap(h, m)
+	} else {
+		// writes to a hash never fail
+		_, _ = fmt.Fprintf(h, "%+v", object)
+	}
+	var sum [28]byte
+	return hex.EncodeToString(h.Sum(sum[:0]))
+}
+
+// hashByteMap writes the exact text fmt renders for m with "%+v" to h,
+// e.g. "map[bar:[118 50] foo:[118 49]]", without building it in memory.
+func hashByteMap(h *sha3.SHA3, m map[string][]byte) {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	const (
+		bufSize = 1024
+		// the longest text appended between two flush checks: a space and three digits.
+		maxAppend = 4
+	)
+	var array [bufSize]byte
+	buf := append(array[:0], "map["...)
+	for i, k := range keys {
+		if i > 0 {
+			buf = append(buf, ' ')
+		}
+		_, _ = h.Write(buf)
+		buf = buf[:0]
+		// keys have no size limit here, so copy them through the buffer in chunks.
+		for rest := k; rest != ""; {
+			n := copy(array[:], rest)
+			_, _ = h.Write(array[:n])
+			rest = rest[n:]
+		}
+		buf = append(buf, ':', '[')
+		for j, b := range m[k] {
+			if len(buf) > bufSize-maxAppend {
+				_, _ = h.Write(buf)
+				buf = buf[:0]
+			}
+			if j > 0 {
+				buf = append(buf, ' ')
+			}
+			buf = strconv.AppendUint(buf, uint64(b), 10)
+		}
+		// flush so the closing bracket and the next separator always fit.
+		_, _ = h.Write(buf)
+		buf = append(buf[:0], ']')
+	}
+	buf = append(buf, ']')
+	_, _ = h.Write(buf)
 }
 
 // ErrorContains checks if the error message contains the specified substring.

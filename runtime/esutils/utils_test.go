@@ -685,6 +685,21 @@ func TestRewriteTransformLimits(t *testing.T) {
 	assert.ErrorContains(t, err, "safety limit")
 }
 
+func TestRewriteTransformFunctions(t *testing.T) {
+	in := map[string][]byte{"my-key": []byte("v")}
+	for tmpl, want := range map[string]string{
+		`{{ .value | upper | replace "-" "_" }}`:                          "MY_KEY",
+		`{{ define "x" }}{{ upper . }}{{ end }}{{ template "x" .value }}`: "MY-KEY",
+		"fixed": "fixed",
+	} {
+		got, err := RewriteTransform(esv1.ExternalSecretRewriteTransform{Template: tmpl}, in)
+		assert.NoError(t, err)
+		assert.Equal(t, map[string][]byte{want: []byte("v")}, got)
+	}
+	_, err := RewriteTransform(esv1.ExternalSecretRewriteTransform{Template: "{{ nosuchfunc .value }}"}, in)
+	assert.ErrorContains(t, err, `function "nosuchfunc" not defined`)
+}
+
 func TestRewriteBounds(t *testing.T) {
 	// 24 rules that double a 1-byte key would build 2^24 bytes = 16 MiB.
 	chain := make([]esv1.ExternalSecretRewrite, 24)

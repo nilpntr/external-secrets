@@ -51,6 +51,15 @@ type client struct {
 	tokenExpiryTime *time.Time
 	namespace       string
 	storeKind       string
+
+	// propertyReads holds the secrets GetSecret read to extract a property, so that several
+	// properties of one secret cost one request and come from the same version of it.
+	// A client lives for one reconcile and is not used concurrently. Writes clear the map.
+	propertyReads map[secretVersion]map[string]any
+}
+
+type secretVersion struct {
+	key, version string
 }
 
 func (c *client) newConfig(ctx context.Context) (*vault.Config, error) {

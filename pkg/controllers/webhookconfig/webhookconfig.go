@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -59,7 +60,7 @@ type Reconciler struct {
 	// we're ready when we're not the leader or
 	// if we've reconciled the webhook config when we're the leader.
 	leaderChan     <-chan struct{}
-	leaderElected  bool
+	leaderElected  atomic.Bool
 	webhookReadyMu *sync.Mutex
 	webhookReady   bool
 }
@@ -87,7 +88,6 @@ func New(k8sClient client.Client, scheme *runtime.Scheme, leaderChan <-chan stru
 		SecretName:      opts.SecretName,
 		SecretNamespace: opts.SecretNamespace,
 		leaderChan:      leaderChan,
-		leaderElected:   false,
 		webhookReadyMu:  &sync.Mutex{},
 		webhookReady:    false,
 	}
@@ -156,17 +156,18 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options)
 func (r *Reconciler) ReadyCheck(_ *http.Request) error {
 	// skip readiness check if we're not leader
 	// as we depend on caches and being able to reconcile Webhooks
-	if !r.leaderElected {
+	if !r.leaderElected.Load() {
 		select {
 		case <-r.leaderChan:
-			r.leaderElected = true
+			r.leaderElected.Store(true)
 		default:
 			return nil
 		}
 	}
 	r.webhookReadyMu.Lock()
-	defer r.webhookReadyMu.Unlock()
-	if !r.webhookReady {
+	ready := r.webhookReady
+	r.webhookReadyMu.Unlock()
+	if !ready {
 		return errors.New(errWebhookNotReady)
 	}
 

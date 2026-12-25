@@ -134,3 +134,25 @@ func TestGetManagedKeysFindsKeysForLongNames(t *testing.T) {
 		})
 	}
 }
+
+func TestClearOwnedMetadata(t *testing.T) {
+	entry := func(manager, raw string) metav1.ManagedFieldsEntry {
+		return metav1.ManagedFieldsEntry{Manager: manager, FieldsV1: &metav1.FieldsV1{Raw: []byte(raw)}}
+	}
+	secret := &corev1.Secret{ManagedFields: []metav1.ManagedFieldsEntry{
+		entry(FieldOwner("es"), `{"f:metadata":{"f:labels":{".":{},"f:ours":{}},"f:annotations":{".":{},"f:ours":{}}}}`),
+		entry(FieldOwner("es"), `{"f:metadata":{"f:labels":{"f:ours-too":{}}}}`),
+		entry(FieldOwner("es"), `{"f:data":{"f:key":{}}}`),
+		entry(FieldOwner("es"), `{"f:metadata":"unexpected"}`),
+		entry("kubectl", `{"f:metadata":{"f:labels":{"f:theirs":{}},"f:annotations":{"f:theirs":{}}}}`),
+	}}
+	labels := map[string]string{"ours": "1", "ours-too": "1", "theirs": "1", "unowned": "1"}
+	annotations := map[string]string{"ours": "1", "ours-too": "1", "theirs": "1"}
+
+	require.NoError(t, ClearOwnedMetadata(secret, "es", labels, annotations))
+	assert.Equal(t, map[string]string{"theirs": "1", "unowned": "1"}, labels)
+	assert.Equal(t, map[string]string{"ours-too": "1", "theirs": "1"}, annotations)
+
+	secret.ManagedFields = []metav1.ManagedFieldsEntry{entry(FieldOwner("es"), `{`)}
+	require.Error(t, ClearOwnedMetadata(secret, "es", labels, annotations))
+}

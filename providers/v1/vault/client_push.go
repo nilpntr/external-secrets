@@ -38,6 +38,7 @@ func (c *client) PushSecret(ctx context.Context, secret *corev1.Secret, data esv
 		value []byte
 		err   error
 	)
+	clear(c.propertyReads)
 	key := data.GetSecretKey()
 	if key == "" {
 		// Must convert secret values to string, otherwise data will be sent as base64 to Vault
@@ -160,6 +161,7 @@ func (c *client) PushSecret(ctx context.Context, secret *corev1.Secret, data esv
 }
 
 func (c *client) DeleteSecret(ctx context.Context, remoteRef esv1.PushSecretRemoteRef) error {
+	clear(c.propertyReads)
 	path := c.buildPath(remoteRef.GetRemoteKey())
 	metaPath, err := c.buildMetadataPath(remoteRef.GetRemoteKey())
 	if err != nil {

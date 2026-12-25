@@ -101,6 +101,18 @@ type SecretsClient interface {
 	Close(ctx context.Context) error
 }
 
+// +kubebuilder:object:root=false
+// +kubebuilder:object:generate=false
+// +k8s:deepcopy-gen:interfaces=nil
+// +k8s:deepcopy-gen:nil
+
+// ConcurrentSecretsClient is an optional interface implemented by SecretsClient
+// implementations whose read methods (GetSecret) are safe to call concurrently
+// on the same client instance.
+type ConcurrentSecretsClient interface {
+	SupportsConcurrentReads() bool
+}
+
 // NoSecretErr is a sentinel error for when a secret is not found.
 var NoSecretErr = NoSecretError{}
 

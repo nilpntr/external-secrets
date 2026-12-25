@@ -122,9 +122,9 @@ func assertIndexMatchesGauge(t *testing.T, g *prometheus.GaugeVec) {
 	t.Helper()
 	for _, byCond := range indexOf(g).entries {
 		for _, sets := range byCond {
-			for _, lvs := range sets {
-				if !g.DeleteLabelValues(lvs...) {
-					t.Fatalf("index has a series that is not in the gauge: %v", lvs)
+			for _, entry := range sets {
+				if !g.DeleteLabelValues(entry.lvs...) {
+					t.Fatalf("index has a series that is not in the gauge: %v", entry.lvs)
 				}
 			}
 		}

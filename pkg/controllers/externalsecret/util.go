@@ -21,6 +21,7 @@ import (
 	"sort"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
@@ -78,6 +79,29 @@ func filterOutCondition(conditions []esv1.ExternalSecretStatusCondition, condTyp
 
 func fqdnFor(name string) string {
 	return templating.FieldOwner(name)
+}
+
+// secretsEqual reports the same as equality.Semantic.DeepEqual, but compares the
+// data without reflection, which is slow for byte slices.
+func secretsEqual(a, b *v1.Secret) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	// nil and empty are equal, for the map as well as for its values. A missing key is not
+	// equal to a key without a value.
+	if len(a.Data) != len(b.Data) {
+		return false
+	}
+	for key, aVal := range a.Data {
+		if bVal, ok := b.Data[key]; !ok || !bytes.Equal(aVal, bVal) {
+			return false
+		}
+	}
+
+	// everything else goes through DeepEqual, so fields added to Secret later are not missed.
+	aRest, bRest := *a, *b
+	aRest.Data, bRest.Data = nil, nil
+	return equality.Semantic.DeepEqual(&aRest, &bRest)
 }
 
 // diffSecretDataKeys compares a secret's data keys before and after a mutation

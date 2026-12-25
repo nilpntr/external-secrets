@@ -22,12 +22,17 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	client "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -365,5 +370,87 @@ func TestCheckCertChain(t *testing.T) {
 	err = CheckCerts(cert, rec.dnsName, time.Now())
 	if err == nil {
 		t.Error("expected failure due to wrong certificate name, got success")
+	}
+}
+
+func TestReconcileDoesNotRequeueUnrelatedCRD(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatalf("add clientgo scheme: %v", err)
+	}
+	if err := apiextensionsv1.AddToScheme(s); err != nil {
+		t.Fatalf("add apiextensions scheme: %v", err)
+	}
+
+	svc := newService()
+	secret := newSecret()
+	managedCRD := newCRD()
+	c := client.NewClientBuilder().WithScheme(s).WithObjects(&svc, &secret, &managedCRD).Build()
+
+	rec := New(c, s, make(chan struct{}), logr.Discard(), 5*time.Minute, Opts{
+		SvcName:         "foo",
+		SvcNamespace:    "default",
+		SecretName:      "foo",
+		SecretNamespace: "default",
+		Resources:       []string{"one"},
+	})
+
+	res, err := rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "unrelated.example.io"}})
+	if err != nil {
+		t.Fatalf("unexpected error for unrelated CRD: %v", err)
+	}
+	if res.RequeueAfter != 0 || res.Requeue {
+		t.Fatalf("unrelated CRD must not be requeued, got %+v", res)
+	}
+
+	res, err = rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "one"}})
+	if err != nil {
+		t.Fatalf("unexpected error for managed CRD: %v", err)
+	}
+	if res.RequeueAfter != 5*time.Minute {
+		t.Fatalf("managed CRD RequeueAfter = %v, want 5m", res.RequeueAfter)
+	}
+}
+
+func TestReadyCheckConcurrentRaceFree(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatalf("add clientgo scheme: %v", err)
+	}
+	eps := &discoveryv1.EndpointSlice{
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"10.0.0.1"},
+			Conditions: discoveryv1.EndpointConditions{Ready: new(true)},
+		}},
+	}
+	eps.Name = "foo-slice"
+	eps.Namespace = "default"
+	eps.Labels = map[string]string{discoveryv1.LabelServiceName: "foo"}
+
+	c := client.NewClientBuilder().WithScheme(s).WithObjects(eps).Build()
+	leaderCh := make(chan struct{})
+	rec := New(c, s, leaderCh, logr.Discard(), time.Minute, Opts{
+		SvcName:      "foo",
+		SvcNamespace: "default",
+		Resources:    []string{"one"},
+	})
+	rec.readyStatusMap["one"] = true
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				_ = rec.ReadyCheck(nil)
+			}
+		}()
+	}
+	close(leaderCh)
+	wg.Wait()
+
+	if err := rec.ReadyCheck(nil); err != nil {
+		t.Fatalf("expected ReadyCheck to succeed after leader election, got %v", err)
 	}
 }
